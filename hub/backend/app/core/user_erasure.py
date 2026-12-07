@@ -100,6 +100,10 @@ HANDLED_TABLES: dict[str, tuple[str, str]] = {
     "workspace": (ERASE, "workspace of a room"),
     "workspace_switch_request": (ERASE, "go with the room"),
     "workspace_managed_process": (ERASE, "go with the workspace"),
+    "pipeline_def": (ERASE, "pipeline templates; go with the room"),
+    "pipeline_version": (ERASE, "saved versions of a template; go with the room"),
+    "pipeline_run": (ERASE, "pipeline runs; go with the room"),
+    "pipeline_trigger": (ERASE, "schedules and webhooks, their keys included; go with the room"),
     # Records of payment and spending: no sign of who the user was
     "userquota": (KEEP, "plan, period and quota counters; the plan period is a payment record"),
     "mcp_credit_wallet": (KEEP, "balance of paid credits"),

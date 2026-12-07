@@ -53,7 +53,6 @@ function TimesEditor({ times, onChange }) {
   return (
     <div className="flex flex-wrap items-center gap-1.5" data-testid="schedule-times">
       {times.map((t, i) => (
-        // eslint-disable-next-line react/no-array-index-key
         <span key={i} className="flex items-center gap-0.5">
           <input type="time" value={t} onChange={(e) => set(i, e.target.value)} aria-label={`${pt('scheduleTimes')} ${i + 1}`}
             className={`${inputCls} !w-auto`} style={inputStyle} />

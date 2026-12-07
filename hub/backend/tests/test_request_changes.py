@@ -91,6 +91,8 @@ def _make_task(
     t.dispatch_status = DispatchStatus.READY
     t.rework_count = rework_count
     t.stall_streak = 0
+    # An ordinary task, not a pipeline node (internal design notes E4 skips the review).
+    t.pipeline_run_id = None
     return t
 
 

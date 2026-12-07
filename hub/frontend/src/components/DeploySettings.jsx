@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Rocket, AlertTriangle, Info, XCircle, Save, ArrowRight } from 'lucide-react';
 
 /*
@@ -39,7 +39,9 @@ const FIX_TARGET = {
   deploy_tools_too_wide: 'mcp',
 };
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const OPEN_ROOM_SECRETS_EVENT = 'legion:open-room-secrets';
+// eslint-disable-next-line react-refresh/only-export-components
 export const ROOM_MCP_SECTION_ID = 'room-mcp-servers';
 
 function Hint({ children }) {

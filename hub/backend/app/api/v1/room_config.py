@@ -35,6 +35,7 @@ from app.models.room import RoomUserLink
 from app.models.secret import SecretPurpose
 from app.models.user import User
 from app.schemas.room_config import (
+    DeployProfileOut,
     RoomEnvImportRequest,
     RoomEnvironmentOut,
     RoomEnvironmentUpdate,
@@ -136,6 +137,21 @@ async def _verify_membership(room_id: UUID, user: User, db: AsyncSession) -> Non
     )
     if not res.scalars().first():
         raise HTTPException(status_code=403, detail="Not a member of this room")
+
+
+@router.get("/{room_id}/deploy-profile", response_model=DeployProfileOut)
+async def get_room_deploy_profile(
+    room_id: UUID,
+    db: AsyncSession = Depends(get_session),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """How this Room deploys, who can deploy and what is missing
+    (internal design notes E0). Metadata only — never a secret."""
+    from app.core import deploy_profile
+
+    await _verify_membership(room_id, current_user, db)
+    profile = await deploy_profile.room_deploy_profile(db, room_id)
+    return profile.to_dict()
 
 
 @router.get("/{room_id}/variables", response_model=List[RoomVariableOut])

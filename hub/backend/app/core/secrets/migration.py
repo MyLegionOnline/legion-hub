@@ -218,6 +218,9 @@ async def discover_legacy_sources(db: AsyncSession, *, limit: int | None = None)
         for key, kind, purpose, binding_key, label in (
             ("access_token", SecretKind.GIT_ACCESS_TOKEN, SecretPurpose.GIT_HTTPS, "access_token_secret_binding_id", "Migrated Git credential"),
             ("webhook_secret", SecretKind.GIT_WEBHOOK_SECRET, SecretPurpose.GIT_WEBHOOK, "webhook_secret_binding_id", "Migrated Git webhook secret"),
+            # internal design notes E1 — the deploy hook's signing key
+            # used to live in git_config as plain text.
+            ("deploy_hook_secret", SecretKind.GIT_WEBHOOK_SECRET, SecretPurpose.DEPLOY_HOOK, "deploy_hook_secret_binding_id", "Migrated deploy hook secret"),
         ):
             value = _string_value(config.get(key))
             if value is not None:

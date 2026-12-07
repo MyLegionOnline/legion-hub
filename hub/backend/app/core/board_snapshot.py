@@ -56,8 +56,10 @@ BOARD_STATE_ORDER: tuple[str, ...] = (
     "resuming",
     "waiting_review",
     "blocked",
+    "failed",
     "rejected",
     "completed",
+    "skipped",
     "cancelled",
     "continued",
 )
@@ -65,7 +67,7 @@ BOARD_STATE_ORDER: tuple[str, ...] = (
 # Finished states: no agent-driven transition leads out of them (the only way
 # out is a person cancelling a continued chain by hand), so they are collapsed
 # into a counter instead of listed task by task.
-COLLAPSED_STATES: frozenset[str] = frozenset({"completed", "cancelled", "continued"})
+COLLAPSED_STATES: frozenset[str] = frozenset({"completed", "cancelled", "continued", "skipped"})
 
 _TITLE_MAX_CHARS = 90
 _DEFAULT_TASKS_PER_COLUMN = 6
@@ -111,9 +113,16 @@ def _blocked_reason(task: Task) -> Optional[str]:
     cost one round trip per card.
     """
     state = _enum_value(task.state)
+    if state == "failed":
+        # runtime_status=needs_retry — the card shows a Retry button.
+        if task.auto_retry_at is not None:
+            return "Failed — automatic retry scheduled"
+        return f"Failed ({task.stop_reason}) — Retry" if task.stop_reason else "Failed — Retry"
     if state == "blocked":
         # runtime_status=needs_retry — the card shows a Retry button.
         return "Not started — Retry"
+    if state == "skipped":
+        return "Skipped — a predecessor did not finish"
     if task.dispatch_status == DispatchStatus.BLOCKED:
         return "Waiting for predecessor"
     if state in ("paused", "pausing", "resuming"):
@@ -327,7 +336,11 @@ async def build_board_snapshot(room_id: UUID, db: AsyncSession) -> dict[str, Any
     blocked = sum(
         1
         for t in tasks
-        if _enum_value(t.state) == "blocked" or t.dispatch_status == DispatchStatus.BLOCKED
+        if _enum_value(t.state) not in COLLAPSED_STATES
+        and (
+            _enum_value(t.state) in ("blocked", "failed")
+            or t.dispatch_status == DispatchStatus.BLOCKED
+        )
     )
     return {
         "goals": goal_blocks,
@@ -362,8 +375,10 @@ _STATE_LABELS: dict[str, str] = {
     "resuming": "Resuming",
     "waiting_review": "Waiting Review",
     "blocked": "Blocked",
+    "failed": "Failed",
     "rejected": "Rejected",
     "completed": "Completed",
+    "skipped": "Skipped",
     "cancelled": "Cancelled",
     "continued": "Continued",
 }

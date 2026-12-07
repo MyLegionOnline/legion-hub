@@ -248,6 +248,10 @@ class SessionCloseActions(BaseModel):
     # what was decided; the dispatch decision itself is taken from the raw tool
     # input (proxy_session.classify_review_verdict) before the session closes.
     verdict: Optional[str] = None
+    # internal design notes E2: the structured result of a task
+    # with an output_schema, already checked by core.task_output before the
+    # session closes. Offered in the close tool only to such tasks.
+    output: Optional[Any] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -305,7 +309,7 @@ _KIND_ALLOWED: dict[str, frozenset[str]] = {
     "cm_self_plan": frozenset({"tasks_create", "summary"}),
     # cm_agent_proxy is split by .side (values mirror CmAgentProxySession.side)
     "cm_agent_proxy_agent": frozenset(
-        {"agent_memory_patch", "tasks_update", "file_writes", "summary"}
+        {"agent_memory_patch", "tasks_update", "file_writes", "summary", "output"}
     ),
     "cm_agent_proxy_chat_master": frozenset(
         {"agent_memory_patch", "room_memory_patch", "plan_update", "summary", "verdict"}
@@ -561,12 +565,21 @@ OPENAI_CLOSE_TOOL: dict[str, Any] = {
 }
 
 
-def close_tool_for_kind(matrix_key: str, fmt: Literal["anthropic", "openai"]) -> dict[str, Any]:
+def close_tool_for_kind(
+    matrix_key: str,
+    fmt: Literal["anthropic", "openai"],
+    *,
+    with_output: bool = False,
+) -> dict[str, Any]:
     """Return a close_session tool schema restricted to fields allowed for *matrix_key*.
 
     LLMs can only request actions listed in the schema — this prevents user_cm_*
     sessions from even attempting file_writes, which is not in their allowed set.
     Falls back to the full schema for unknown matrix_key values.
+
+    ``with_output`` adds the required ``output`` field — only for a task that
+    has an output_schema (internal design notes E2); every other close tool stays
+    as it was.
     """
     allowed = _KIND_ALLOWED.get(matrix_key, frozenset())
     if not allowed:
@@ -574,6 +587,11 @@ def close_tool_for_kind(matrix_key: str, fmt: Literal["anthropic", "openai"]) ->
         return ANTHROPIC_CLOSE_TOOL if fmt == "anthropic" else OPENAI_CLOSE_TOOL
     props = {k: v for k, v in _TOOL_INPUT_SCHEMA["properties"].items() if k in allowed}
     schema: dict[str, Any] = {"type": "object", "properties": props}
+    if with_output and "output" in allowed:
+        from app.core.task_output import CLOSE_OUTPUT_PROPERTY
+
+        props["output"] = CLOSE_OUTPUT_PROPERTY
+        schema["required"] = ["output"]
     if fmt == "anthropic":
         return {
             "name": "close_session",

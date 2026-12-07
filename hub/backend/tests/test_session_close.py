@@ -589,9 +589,12 @@ class TestCloseToolForKind:
 
     # Exact allowed fields match the _KIND_ALLOWED matrix
     def test_props_match_kind_allowed_matrix(self):
+        # ``output`` is allowed for the agent side but offered only to a task
+        # with an output_schema (internal design notes E2, test_task_output.py).
         for mk, allowed in _KIND_ALLOWED.items():
             props = self._props_anthropic(mk)
-            assert props == allowed, f"Mismatch for {mk}: got {props}, expected {allowed}"
+            expected = allowed - {"output"}
+            assert props == expected, f"Mismatch for {mk}: got {props}, expected {expected}"
 
     def test_agent_subtask_only_allows_memory_and_summary(self):
         """Stage 5.4: a run_subtask child's own row never receives file_writes/tasks_*."""

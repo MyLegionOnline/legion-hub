@@ -1211,7 +1211,10 @@ async def pause_workspace_tasks(
         .where(
             Task.room_id == room_id,
             Task.state.in_(
-                [TaskState.IN_PROGRESS, TaskState.PAUSING, TaskState.RESUMING, TaskState.BLOCKED]
+                [
+                    TaskState.IN_PROGRESS, TaskState.PAUSING, TaskState.RESUMING,
+                    TaskState.BLOCKED, TaskState.FAILED,
+                ]
             )
             | ((Task.state == TaskState.ASSIGNED) & Task.auto_retry_reason.is_not(None)),
         )
@@ -1255,10 +1258,10 @@ async def pause_workspace_tasks(
         task.auto_retry_at = None
         task.auto_retry_reason = None
         task.updated_at = now.replace(tzinfo=None)
-        # Preserve the diagnostic BLOCKED lifecycle state; it is distinct from
+        # Preserve the diagnostic BLOCKED/FAILED lifecycle state; it is distinct from
         # whether a stale runtime is being stopped.  Runnable tasks move into
         # PAUSING and become PAUSED only when their run acknowledges the fence.
-        if task.state != TaskState.BLOCKED:
+        if task.state not in (TaskState.BLOCKED, TaskState.FAILED):
             task.state = TaskState.PAUSING if live_run else TaskState.PAUSED
         if not live_run:
             task.runtime_state = RUNTIME_PAUSED

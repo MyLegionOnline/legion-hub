@@ -28,6 +28,9 @@ class User(UserBase, table=True):
     # Set when the user's data was erased (internal design notes stage 13): the row
     # is then an anonymous shell that billing records still point to.
     erased_at: Optional[datetime] = Field(default=None, sa_column=sa.Column(sa.DateTime(timezone=True), nullable=True))
+    # IANA time zone of the user (internal design notes R17):
+    # pipeline schedules saved by this user are read in it. NULL = UTC.
+    timezone: Optional[str] = Field(default=None, sa_column=sa.Column(sa.String(64), nullable=True))
 
     agents: List["Agent"] = Relationship(back_populates="owner")
     created_rooms: List["Room"] = Relationship(back_populates="creator")

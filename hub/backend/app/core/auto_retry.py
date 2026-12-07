@@ -19,7 +19,7 @@ from app.models.message import (
     TASK_AUTO_RETRY_SKIPPED,
 )
 from app.models.room import Room
-from app.models.task import Task, TaskState
+from app.models.task import TASK_ATTENTION_STATES, Task, TaskState
 from app.models.workspace import Workspace, WorkspaceUsage
 
 logger = logging.getLogger(__name__)
@@ -36,6 +36,9 @@ _AUTO_RETRY_ACTIONS: dict[str, RestartMode] = {
     "proxy_error": "retry",
     "tool_calls": "resume",
     "context_window": "resume",
+    # internal design notes E2: the output failed its schema after the in-session
+    # rejections; a fresh session gets another go.
+    "output_invalid": "retry",
 }
 _BACKOFF_SECONDS = (30, 120, 480)
 
@@ -211,7 +214,7 @@ async def schedule_auto_retry(
     action = auto_retry_action(reason, http_status)
     if (
         action is None
-        or task.state != TaskState.BLOCKED
+        or task.state not in TASK_ATTENTION_STATES
         or task.origin == "direct_connector"
         or task.auto_retry_at is not None
     ):
@@ -303,7 +306,7 @@ async def run_due_auto_retries(db: AsyncSession, *, now: datetime | None = None)
             await db.execute(
                 select(Task)
                 .where(
-                    Task.state == TaskState.BLOCKED,
+                    Task.state.in_(TASK_ATTENTION_STATES),
                     Task.auto_retry_at <= (func.now() if now is None else now),
                 )
                 .order_by(Task.auto_retry_at, Task.id)

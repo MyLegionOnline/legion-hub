@@ -11,7 +11,7 @@ export function autoRetrySettings(enabled, attempts, fallback = DEFAULT_AUTO_RET
 }
 
 export function hasScheduledAutoRetry(task) {
-  return task.state === 'blocked' && Boolean(task.auto_retry_at);
+  return (task.state === 'blocked' || task.state === 'failed') && Boolean(task.auto_retry_at);
 }
 
 // A pending attempt can disappear without a task event, for example after a

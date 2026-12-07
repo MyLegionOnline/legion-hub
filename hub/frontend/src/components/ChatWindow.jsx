@@ -9,6 +9,7 @@ import { AutoRetryBadge } from './AutoRetryBadge';
 import { hasScheduledAutoRetry, useAutoRetryRefresh } from '../lib/autoRetry';
 import { retryTaskRequest, describeInterruption, interruptionTitle } from './TaskPanel';
 import { GitFlowReviewCard, isGitFlowCheckpoint } from './GitFlowCards';
+import { PipelineEventCard, PIPELINE_CARD_EVENTS } from './PipelineCards';
 import { startMcpOAuthPopup } from '../api/mcp';
 import { ConfirmDialog } from './ConfirmDialog';
 import { RemoteDivergenceCard } from './RemoteDivergenceCard';
@@ -22,6 +23,7 @@ import { NOT_IN_ROOM_LABEL, notifyRoomAgentsChanged, onRoomAgentsChanged } from 
 import { notifyRoomMcpChanged } from '../lib/roomMcp';
 import StorageBanner from './StorageBanner';
 import { RenewPlanLink } from './PlanBanner';
+import { PIPELINE_RUN_EVENT } from '../lib/pipelineUi';
 
 const AUTO_RETRY_EVENTS = new Set([
   'TASK_AUTO_RETRY_SCHEDULED', 'TASK_AUTO_RETRIED', 'TASK_AUTO_RETRY_EXHAUSTED', 'TASK_AUTO_RETRY_CANCELLED',
@@ -1627,6 +1629,9 @@ function PlanConfirmCard({ msg, onAccepted, onEdit, token }) {
   const [error, setError] = useState(null);
   const { session_id, goal_title, goal_description, plan_summary } = msg.metadata || {};
   const planSteps = Array.isArray(msg.metadata?.plan_steps) ? msg.metadata.plan_steps : [];
+  // Deploy steps the room cannot run as planned (deploy_profile_plan E4).
+  // Soft: the plan can still be accepted; Edit lets ChatMaster fix it.
+  const deployNotices = Array.isArray(msg.metadata?.deploy_notices) ? msg.metadata.deploy_notices : [];
 
   const doAccept = async () => {
     if (pending || actioned) return;
@@ -1704,9 +1709,38 @@ function PlanConfirmCard({ msg, onAccepted, onEdit, token }) {
                         {String(s.assignee).startsWith('@') ? s.assignee : `@${s.assignee}`}
                       </span>
                     )}
+                    {s.kind === 'deploy' && (
+                      <span
+                        className="ml-1 px-1 rounded text-[10px]"
+                        style={{ color: '#38bdf8', border: '1px solid rgba(56,189,248,0.4)' }}
+                        title="This step deploys or changes a live server"
+                      >
+                        deploy
+                      </span>
+                    )}
                   </li>
                 ))}
               </ul>
+            )}
+            {deployNotices.length > 0 && (
+              <div
+                className="mt-2 px-2 py-1.5 rounded-lg flex flex-col gap-1"
+                style={{ background: 'rgba(248,113,113,0.08)', border: '1px solid rgba(248,113,113,0.35)' }}
+                data-testid="plan-deploy-notices"
+              >
+                <span className="font-medium" style={{ color: '#f87171' }}>
+                  This room cannot run the deploy as planned
+                </span>
+                {deployNotices.map((n, i) => (
+                  <span key={i} className="leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                    {n.message}
+                  </span>
+                ))}
+                <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                  You can still accept the plan, or press Edit and ask ChatMaster to change it.
+                  Deploy settings are in the repository settings → Deploy.
+                </span>
+              </div>
             )}
           </div>
           <span style={{ color: 'var(--text-muted)', flexShrink: 0 }}>{msg.time}</span>
@@ -2303,6 +2337,9 @@ function Message({ msg, prevMsg, tokenMap, taskActions, onPlanAccepted, onPlanEd
         onDone={taskActions?.onDone}
       />
     );
+  }
+  if (PIPELINE_CARD_EVENTS.has(msg.eventType)) {
+    return <PipelineEventCard msg={msg} token={taskActions?.token} roomId={taskActions?.roomId} onDone={taskActions?.onDone} />;
   }
   if (msg.eventType === 'AGENT_QUESTION') {
     return <AgentQuestionCard msg={msg} token={taskActions?.token} roomId={taskActions?.roomId} />;
@@ -3188,7 +3225,12 @@ function CheckpointRequestCard({ msg, token, roomId, onDone }) {
           <ListChecks size={15} style={{ color: '#38bdf8', flexShrink: 0, marginTop: 1 }} />
           <div className="flex-1 min-w-0">
             <span className="font-semibold" style={{ color: '#38bdf8' }}>Your decision is required</span>
-            <p className="mt-0.5 font-medium leading-snug" style={{ color: 'var(--text-primary)' }}>
+            {payload.pipeline_run_id && (
+              <span data-testid="checkpoint-pipeline-label" className="ml-2 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                Pipeline{payload.pipeline_name ? ` "${payload.pipeline_name}"` : ''} · approval {payload.pipeline_node_key}
+              </span>
+            )}
+            <p className="mt-0.5 font-medium leading-snug whitespace-pre-wrap" style={{ color: 'var(--text-primary)' }}>
               {payload.prompt || msg.content || 'Confirm to continue'}
             </p>
           </div>
@@ -4345,6 +4387,12 @@ function RoomChat({ room, token, pullConflictFocus, onDelete, onRoomStateChange,
               ? { ...m, metadata: { ...(m.metadata || {}), [field]: data.ts || new Date().toISOString() } }
               : m)));
           }
+          return;
+        }
+        if (data.type === 'pipeline_run') {
+          // internal design notes E5: STARTED / UPDATED / FINISHED
+          // frames for the Pipelines tab, which listens on the window.
+          window.dispatchEvent(new CustomEvent(PIPELINE_RUN_EVENT, { detail: data }));
           return;
         }
         if (data.type !== 'message') return;

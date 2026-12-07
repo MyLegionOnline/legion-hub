@@ -290,6 +290,22 @@ class GitReleaseRemoteStatusResponse(BaseModel):
     working_behind: Optional[int] = None
 
 
+class GitFastForwardRequest(BaseModel):
+    """Fast-forward ``branch`` to ``to_ref`` (the working branch after a publication)."""
+
+    branch: str
+    to_ref: str = "refs/heads/main"
+
+
+class GitFastForwardResponse(BaseModel):
+    ok: bool
+    state: str = "busy"
+    branch_sha: Optional[str] = None
+    target_sha: Optional[str] = None
+    error: Optional[str] = None
+    busy: bool = False
+
+
 class GitBackfillExcludesResponse(BaseModel):
     """internal design notes Stage 3 — ``.git/info/exclude`` backfill result."""
 

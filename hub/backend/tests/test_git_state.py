@@ -37,6 +37,7 @@ def _task(room_id, branch, state=TaskState.WAITING_REVIEW, goal_id=None, title="
     t.branch_name = branch
     t.state = state
     t.goal_id = goal_id
+    t.pipeline_run_id = None
     t.title = title
     t.ci_status = None
     t.risk = None

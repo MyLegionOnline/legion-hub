@@ -77,6 +77,8 @@ class ContextAssembly:
     evicted_reads: list[dict[str, Any]] = field(default_factory=list)
     #: Observation refs whose payload this assembly removed from the context.
     evicted_observations: list[str] = field(default_factory=list)
+    #: Skills whose every loaded body this assembly removed from the context.
+    evicted_skills: list[str] = field(default_factory=list)
     #: Arguments of past write_file/edit_file calls replaced by receipts.
     compacted_args: int = 0
     compacted_arg_tokens: int = 0
@@ -314,6 +316,35 @@ def _evicted_observations(
             continue
         refs.extend(_OBSERVATION_REF.findall(_text(result.content)))
     return list(dict.fromkeys(refs))
+
+
+def _evicted_skills(
+    results: list[_ToolResult], live_call_ids: set[str]
+) -> list[str]:
+    """Skills whose loaded text no longer appears in the active context.
+
+    ``load_skill`` answers a repeat call with "already loaded"; once compaction
+    drops every result that carried the skill's body, that answer would point
+    at text the agent cannot see (internal design notes E1).
+    """
+    from app.core.skills import LOAD_SKILL, LOADED_SKILL_HEADER
+
+    gone: list[str] = []
+    live: set[str] = set()
+    for result in results:
+        if result.tool_name != LOAD_SKILL or _is_receipt(result):
+            continue
+        text = _text(result.content)
+        if not text.startswith(LOADED_SKILL_HEADER):
+            continue
+        name = text[len(LOADED_SKILL_HEADER):].split("\n", 1)[0].strip()
+        if not name:
+            continue
+        if result.call_id in live_call_ids:
+            live.add(name)
+        else:
+            gone.append(name)
+    return [name for name in dict.fromkeys(gone) if name not in live]
 
 
 def _is_receipt(result: _ToolResult) -> bool:
@@ -615,6 +646,7 @@ class ContextAssembler:
         live_call_ids = {final_results[index].call_id for index in final_raw}
         evicted_reads = _evicted_reads(results, live_call_ids)
         evicted_observations = _evicted_observations(results, live_call_ids)
+        evicted_skills = _evicted_skills(results, live_call_ids)
         rejected_reason: str | None = None
         if (
             uses_cumulative_limit()
@@ -644,6 +676,7 @@ class ContextAssembler:
             eviction_mode=self.policy.eviction_mode,
             evicted_reads=evicted_reads,
             evicted_observations=evicted_observations,
+            evicted_skills=evicted_skills,
             compacted_args=compacted_args,
             compacted_arg_tokens=compacted_arg_tokens,
         )
@@ -800,7 +833,11 @@ async def persist_evicted_reads(
     assembly: ContextAssembly, *, session_id: UUID, db: AsyncSession
 ) -> None:
     """Tell the dedupe layer what this assembly compacted out of the context."""
-    if not assembly.evicted_reads and not assembly.evicted_observations:
+    if (
+        not assembly.evicted_reads
+        and not assembly.evicted_observations
+        and not assembly.evicted_skills
+    ):
         return
     try:
         from app.core.context_observations import (
@@ -816,6 +853,10 @@ async def persist_evicted_reads(
             await mark_observations_evicted(
                 db, session_id=session_id, refs=assembly.evicted_observations
             )
+        if assembly.evicted_skills:
+            from app.core.tools._load_skill import forget_loaded_skills
+
+            await forget_loaded_skills(db, session_id, assembly.evicted_skills)
     except Exception:
         # Worst case the agent is refused a re-read it cannot see — noisy, but
         # never a reason to fail the provider request.

@@ -3,7 +3,7 @@ import { hasScheduledAutoRetry, useAutoRetryRefresh } from '../lib/autoRetry';
 import { AutoRetryBadge } from './AutoRetryBadge';
 import {
   Plus, RefreshCw, Circle, Clock, CheckCircle2, AlertCircle, Ban,
-  XCircle, Loader2, User2, Target, ChevronDown, ChevronUp, ChevronRight, Bot, GitBranch, RotateCcw,
+  XCircle, SkipForward, Loader2, User2, Target, ChevronDown, ChevronUp, ChevronRight, Bot, GitBranch, RotateCcw,
 } from 'lucide-react';
 import {
   TaskLiveBadge, retryTaskRequest, RuntimeBadge, CheckpointBadge, RUNTIME_ACTIVE,
@@ -30,7 +30,9 @@ const STATE_META = {
   resuming:         { label: 'Resuming',        color: '#60a5fa',            icon: <Loader2 size={10} /> },
   waiting_review:   { label: 'Waiting Review',  color: '#fbbf24',            icon: <AlertCircle size={10} /> },
   blocked:          { label: 'Blocked',         color: '#f87171',            icon: <AlertCircle size={10} /> },
+  failed:           { label: 'Failed',          color: '#ef4444',            icon: <XCircle size={10} /> },
   completed:        { label: 'Completed',       color: '#34d399',            icon: <CheckCircle2 size={10} /> },
+  skipped:          { label: 'Skipped',         color: 'var(--text-muted)',  icon: <SkipForward size={10} /> },
   cancelled:        { label: 'Cancelled',       color: 'var(--text-muted)',  icon: <Ban size={10} /> },
   continued:        { label: 'Continued',       color: '#38bdf8',            icon: <ChevronRight size={10} /> },
 };
@@ -38,8 +40,8 @@ const STATE_META = {
 // Ordered list of all states as they appear in the flow
 const BOARD_STATES = [
   'draft', 'waiting_approval', 'approved', 'assigned',
-  'in_progress', 'pausing', 'paused', 'resuming', 'waiting_review', 'blocked',
-  'completed', 'rejected', 'cancelled', 'continued',
+  'in_progress', 'pausing', 'paused', 'resuming', 'waiting_review', 'blocked', 'failed',
+  'completed', 'rejected', 'skipped', 'cancelled', 'continued',
 ];
 
 // The compact board's labels for the states past Start (the pre-start buttons
@@ -52,6 +54,10 @@ const RUNNING_TRANSITIONS = {
   resuming:         [],
   waiting_review:   [{ state: 'in_progress', label: 'Rework' }, { state: 'completed', label: 'Complete' }],
   blocked:          [{ state: 'in_progress', label: 'Unblock' }, { state: 'cancelled', label: 'Cancel' }],
+  // A failed task restarts through Retry (canRetryTask); here only Cancel.
+  failed:           [{ state: 'cancelled', label: 'Cancel' }],
+  // Comes back by itself when the failed predecessor is retried.
+  skipped:          [{ state: 'cancelled', label: 'Cancel' }],
   rejected: [], completed: [], cancelled: [],
   // Mirrors TaskPanel: a continued task is stoppable, and cancelling it stops
   // the successor chain that is doing the actual work.
@@ -144,8 +150,8 @@ function TaskCard({ task, roomId, token, agents, onRefresh, onShowDiff, liveStat
         <CheckpointBadge task={task} />
         <OriginBadge origin={task.origin} />
         <RequirementCodesChip covered={task.covered_requirements} />
-        {(task.state === 'waiting_review' || task.state === 'blocked') && <RiskBadge risk={task.risk} />}
-        {(task.state === 'waiting_review' || task.state === 'blocked') && task.ci_status && (
+        {(task.state === 'waiting_review' || task.state === 'blocked' || task.state === 'failed') && <RiskBadge risk={task.risk} />}
+        {(task.state === 'waiting_review' || task.state === 'blocked' || task.state === 'failed') && task.ci_status && (
           <CiBadge status={task.ci_status} />
         )}
         {task.rework_count > 0 && (
@@ -280,7 +286,7 @@ function TaskCard({ task, roomId, token, agents, onRefresh, onShowDiff, liveStat
 
           <TaskTreeChip task={task} />
 
-          {(task.state === 'waiting_review' || task.state === 'blocked') && (task.risk || task.ci_status) && (
+          {(task.state === 'waiting_review' || task.state === 'blocked' || task.state === 'failed') && (task.risk || task.ci_status) && (
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
               <RiskBadge risk={task.risk} />
               <CiBadge

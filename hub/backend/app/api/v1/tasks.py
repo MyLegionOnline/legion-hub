@@ -56,7 +56,7 @@ from app.models.task import (
 )
 from app.models.user import User
 from app.schemas.task import (
-    CheckpointResolve, DivergenceResolveRequest, TaskCreate, TaskOut,
+    CheckpointResolve, DivergenceResolveRequest, TaskCreate, TaskDetailOut, TaskOut,
     TaskStateChange, TaskRetry,
     PromotionOut, PromotionResolve, PromotionPreview,
     SessionCreate, SessionComplete, SessionOut, ProxySessionOut, RoomSessionsOut,
@@ -249,7 +249,9 @@ def _merge_handoff_manifests(
     return [merged[key] for key in sorted(merged)]
 
 
-_TERMINAL_TASK_STATES = frozenset({TaskState.COMPLETED, TaskState.CANCELLED, TaskState.CONTINUED})
+_TERMINAL_TASK_STATES = frozenset({
+    TaskState.COMPLETED, TaskState.CANCELLED, TaskState.CONTINUED, TaskState.SKIPPED,
+})
 
 # Fed to the respawned agent when a person clicks "Back to Work" on a task
 # waiting for review, so it knows the submission was not accepted instead of
@@ -277,6 +279,7 @@ _MANUAL_COMPLETE_STATES = frozenset({
     TaskState.PAUSED,
     TaskState.RESUMING,
     TaskState.BLOCKED,
+    TaskState.FAILED,
     # A handed-off task the user considers finished anyway: without this the
     # CONTINUED head (and the successor still grinding away on it) had no exit
     # at all — no Cancel, no Mark Done, nothing to click.
@@ -421,8 +424,8 @@ async def _compute_task_runtime(
         runtime_status = "paused"
     elif task.state == TaskState.REJECTED:
         runtime_status = "rejected"
-    elif task.state == TaskState.BLOCKED:
-        # Workflow-level BLOCKED (agent reported blocked, or a manual
+    elif task.state in (TaskState.BLOCKED, TaskState.FAILED):
+        # Workflow-level BLOCKED/FAILED (agent reported blocked, or a manual
         # Block/Cancel/watchdog reset) — an authoritative "not executing,
         # needs Retry" signal that must win even if dispatch_status is
         # stale-DISPATCHED (change_task_state's Block/Cancel path doesn't
@@ -640,13 +643,16 @@ async def list_tasks(
     await _verify_membership(room_id, current_user, db)
     query = select(Task).where(Task.room_id == room_id).order_by(Task.created_at.asc())
     if auto_retry_pending:
-        query = query.where(Task.state == TaskState.BLOCKED, Task.auto_retry_at.is_not(None))
+        query = query.where(
+            Task.state.in_((TaskState.BLOCKED, TaskState.FAILED)),
+            Task.auto_retry_at.is_not(None),
+        )
     res = await db.execute(query)
     tasks = res.scalars().all()
     return [await _enrich_task(t, db) for t in tasks]
 
 
-@router.get("/{room_id}/tasks/{task_id}", response_model=TaskOut)
+@router.get("/{room_id}/tasks/{task_id}", response_model=TaskDetailOut)
 async def get_task(
     room_id: UUID,
     task_id: UUID,
@@ -655,7 +661,15 @@ async def get_task(
 ) -> Any:
     await _verify_membership(room_id, current_user, db)
     task = await _get_task(task_id, room_id, db)
-    return await _enrich_task(task, db)
+    out = await _enrich_task(task, db)
+    return TaskDetailOut(
+        **out.model_dump(),
+        output=task.output,
+        output_schema=task.output_schema,
+        pipeline_run_id=task.pipeline_run_id,
+        pipeline_node_key=task.pipeline_node_key,
+        pipeline_item_index=task.pipeline_item_index,
+    )
 
 
 @router.get("/{room_id}/tasks/{task_id}/dialogue")
@@ -1427,7 +1441,8 @@ async def resolve_task_checkpoint(
         await db.refresh(task)
 
         # Dependents will never run now — same contract as any rejected
-        # predecessor: TASK_DEPENDENCY_FAILED, they stay blocked.
+        # predecessor: TASK_DEPENDENCY_FAILED, then they are SKIPPED
+        # (task_deps.apply_dependency_skips, watchdog retry loop).
         blocked = await get_blocked_dependents(task.id, db)
         for dep in blocked:
             from app.core.metrics import record_task_dependency_failure
@@ -1486,7 +1501,7 @@ MAX_CONTINUATION_CHAIN_DEPTH = 3
 # the task beyond ASSIGNED.  Keeping ASSIGNED retryable prevents that task from
 # becoming impossible to recover through the normal retry endpoint.
 RETRYABLE_STATES = (
-    TaskState.ASSIGNED, TaskState.IN_PROGRESS, TaskState.BLOCKED,
+    TaskState.ASSIGNED, TaskState.IN_PROGRESS, TaskState.BLOCKED, TaskState.FAILED,
     # PAUSING normally settles to PAUSED when the owning proxy run observes
     # its stop fence.  It can remain there after an interrupted worker,
     # though, and must not become a lifecycle dead end: Retry closes that
@@ -1496,7 +1511,7 @@ RETRYABLE_STATES = (
 
 
 def _require_auto_retry_schedule(task: Task, scheduled_at: datetime) -> None:
-    if task.state != TaskState.BLOCKED or task.auto_retry_at != scheduled_at:
+    if task.state not in (TaskState.BLOCKED, TaskState.FAILED) or task.auto_retry_at != scheduled_at:
         raise HTTPException(status_code=409, detail="This automatic retry is no longer scheduled")
 
 
@@ -2189,10 +2204,12 @@ async def resume_task(
     if task.auto_retry_count > attempt:
         return await _enrich_task(task, db)
 
-    if task.state not in (TaskState.BLOCKED, TaskState.IN_PROGRESS, TaskState.PAUSED):
+    if task.state not in (
+        TaskState.BLOCKED, TaskState.FAILED, TaskState.IN_PROGRESS, TaskState.PAUSED,
+    ):
         raise HTTPException(
             status_code=422,
-            detail="Only paused, blocked or in_progress tasks can be resumed",
+            detail="Only paused, blocked, failed or in_progress tasks can be resumed",
         )
     try:
         await restart_task(task, room_id, db, mode="resume", source="resume")
@@ -2406,6 +2423,13 @@ async def create_task_handoff(
         created_by_agent_id=locked_task.created_by_agent_id,
         continuation_of_task_id=locked_task.id,
         state=TaskState.ASSIGNED,
+        # A pipeline node keeps its place in the run (internal design notes E3).
+        origin=locked_task.origin if locked_task.pipeline_run_id else None,
+        pipeline_run_id=locked_task.pipeline_run_id,
+        pipeline_node_key=locked_task.pipeline_node_key,
+        pipeline_item_index=locked_task.pipeline_item_index,
+        pipeline_rendered_at=locked_task.pipeline_rendered_at,
+        output_schema=locked_task.output_schema,
     )
     db.add(successor)
     await db.flush()
@@ -2472,10 +2496,12 @@ async def delete_task(
     await _verify_membership(room_id, current_user, db)
     task = await _get_task(task_id, room_id, db)
 
-    if task.state not in (TaskState.DRAFT, TaskState.REJECTED, TaskState.CANCELLED):
+    if task.state not in (
+        TaskState.DRAFT, TaskState.REJECTED, TaskState.CANCELLED, TaskState.SKIPPED,
+    ):
         raise HTTPException(
             status_code=422,
-            detail="Only DRAFT, REJECTED or CANCELLED tasks can be deleted",
+            detail="Only DRAFT, REJECTED, CANCELLED or SKIPPED tasks can be deleted",
         )
 
     from sqlalchemy import delete as sa_delete

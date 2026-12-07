@@ -86,7 +86,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Mapping
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 
@@ -413,6 +413,9 @@ GOAL_BRANCH_PREFIX = "goal/"
 # renamed to ``task/<id>`` when that task is written (Stage 2), so this prefix
 # only ever names work that has not been adopted yet.
 SESSION_BRANCH_PREFIX = "session/"
+# internal design notes E4 — a pipeline run collects the work of its
+# node tasks here and lands in the working branch once, at the end.
+PIPELINE_BRANCH_PREFIX = "pipeline/"
 
 
 def _slug(text: str) -> str:
@@ -433,6 +436,13 @@ def goal_branch_name(goal_id: "UUID | str", title: str = "") -> str:
 
 def session_branch_name(session_id: "UUID | str") -> str:
     return f"{SESSION_BRANCH_PREFIX}{session_id}"
+
+
+def pipeline_branch_name(run_id: "UUID | str", name: str = "") -> str:
+    """``pipeline/<slug>-<run8>``; the bare short id when the name has no ASCII words."""
+    slug = _slug(name)
+    short = str(run_id)[:8]
+    return f"{PIPELINE_BRANCH_PREFIX}{slug}-{short}" if slug else f"{PIPELINE_BRANCH_PREFIX}{short}"
 
 
 async def _working_branch(room_id: "UUID | str", db) -> str:
@@ -480,10 +490,21 @@ async def _load_goal(goal_id: "UUID | str", db):
     ).scalar_one_or_none()
 
 
+async def _load_pipeline_run(run_id: "UUID | str", db):
+    from app.models.pipeline import PipelineRun
+
+    return await db.get(PipelineRun, run_id if isinstance(run_id, UUID) else UUID(str(run_id)))
+
+
 async def _task_base_branch(room_id: "UUID | str", task, db) -> str:
-    """The branch a task branches off / merges back into — its goal branch
-    when it has one, otherwise the room's ``working_branch``."""
+    """The branch a task branches off / merges back into — its pipeline run's
+    branch or its goal branch when it has one, otherwise the room's
+    ``working_branch``."""
     target = await _working_branch(room_id, db)
+    if getattr(task, "pipeline_run_id", None):
+        run = await _load_pipeline_run(task.pipeline_run_id, db)
+        if run is not None and run.run_branch:
+            return run.run_branch
     if getattr(task, "goal_id", None):
         goal = await _load_goal(task.goal_id, db)
         if goal is not None and goal.branch_name:
@@ -514,19 +535,51 @@ async def ensure_goal_branch(room_id: "UUID | str", goal, db) -> str:
     return name
 
 
+async def ensure_pipeline_branch(room_id: "UUID | str", run, db) -> str:
+    """Guarantee ``pipeline/<slug>-<run8>`` exists, branched off ``working_branch``.
+
+    The run's node tasks branch off it and merge back into it (E4); the run
+    lands in the working branch once, at the end. Idempotent; persists
+    ``run.run_branch`` (flush only — the caller commits).
+    """
+    from app.core import workspaced_client as wsd
+    from app.models.pipeline import PipelineDef
+
+    if run.run_branch:
+        return run.run_branch
+
+    base = await _working_branch(room_id, db)
+    pdef = await db.get(PipelineDef, run.def_id)
+    name = pipeline_branch_name(run.id, pdef.name if pdef is not None else "")
+    await wsd.create_workspace_branch(str(room_id), name, base=base)
+
+    run.run_branch = name
+    db.add(run)
+    await db.flush()
+    logger.info("ensure_pipeline_branch: room %s run %s → %s (base %s)", room_id, run.id, name, base)
+    return name
+
+
 async def ensure_task_branch(room_id: "UUID | str", task, db) -> str:
     """Create ``task/<id>`` for ``task`` and check it out.
 
-    Base is the goal branch when ``task.goal_id`` is set (created on demand),
-    otherwise the room's ``working_branch`` (``dev`` by default). Persists
-    ``task.branch_name`` (flush only). Returns the branch name.
+    Base is the pipeline run's branch for a node task, the goal branch when
+    ``task.goal_id`` is set (both created on demand), otherwise the room's
+    ``working_branch`` (``dev`` by default). Persists ``task.branch_name``
+    (flush only). Returns the branch name.
     """
     from app.core import workspaced_client as wsd
 
     branch = task_branch_name(task.id)
     base = await _working_branch(room_id, db)
 
-    if getattr(task, "goal_id", None):
+    run = (
+        await _load_pipeline_run(task.pipeline_run_id, db)
+        if getattr(task, "pipeline_run_id", None) else None
+    )
+    if run is not None:
+        base = await ensure_pipeline_branch(room_id, run, db)
+    elif getattr(task, "goal_id", None):
         goal = await _load_goal(task.goal_id, db)
         if goal is not None:
             base = await ensure_goal_branch(room_id, goal, db)
@@ -1554,7 +1607,7 @@ async def finalize_task_gate1(
             logger.warning("finalize_task_gate1: risk failed for task %s: %s", task.id, exc)
             risk = RISK_NORMAL
 
-    task.state = TaskState.WAITING_REVIEW if ci_passed else TaskState.BLOCKED
+    task.state = TaskState.WAITING_REVIEW if ci_passed else TaskState.FAILED
     task.updated_at = datetime.utcnow()
     db.add(task)
     await db.flush()
@@ -1571,13 +1624,13 @@ async def finalize_task_gate1(
         await emit_event(
             room_id=rid,
             event_type="TASK_STATE_CHANGED",
-            content=f"Task blocked — checks failed: {title}",
+            content=f"Task failed — checks failed: {title}",
             db=db,
             task_id=task.id,
             sender_type=sender_type,
             metadata={
                 "task_title": title,
-                "task_state": "blocked",
+                "task_state": "failed",
                 "sender_type": sender_type,
                 "origin": getattr(task, "origin", None),
             },
@@ -2483,16 +2536,83 @@ DEPLOY_HOOK_TIMEOUT = 10.0
 _DEPLOY_COMMIT_LIMIT = 100
 
 
-def _deploy_hook_config(room) -> tuple[str | None, str | None, bool]:
-    """``(deploy_hook_url, deploy_hook_secret, deploy_push_main)`` from
-    ``git_config`` — all optional, all opt-in (the hook is a no-op unless a
-    URL or ``deploy_push_main`` is set)."""
+def _deploy_hook_config(room) -> tuple[str | None, bool]:
+    """``(deploy_hook_url, deploy_push_main)`` from ``git_config`` — both
+    optional, both opt-in (the hook is a no-op unless one is set). The signing
+    key is not here: see :func:`_deploy_hook_signing_key`."""
     raw = getattr(room, "git_config", None)
     cfg: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
     url = str(cfg.get("deploy_hook_url") or "").strip() or None
-    secret = str(cfg.get("deploy_hook_secret") or "").strip() or None
     push_main = cfg.get("deploy_push_main", False) is True
-    return url, secret, push_main
+    return url, push_main
+
+
+class DeployHookKeyUnavailable(Exception):
+    """A signing key is configured but cannot be read — never send unsigned then."""
+
+
+async def _deploy_hook_signing_key(room, db) -> str | None:
+    """The key that signs the hook, or None when the Room signs nothing.
+
+    internal design notes E1. The key lives in the
+    SecretStore, bound to the Room with purpose ``deploy_hook``
+    (``git_config.deploy_hook_secret_binding_id``). A Room that still carries
+    the old plain-text ``deploy_hook_secret`` is read through the controlled
+    legacy fallback until ``scripts/secrets_migrate.py`` moves it. A key that
+    is configured but unreadable raises :class:`DeployHookKeyUnavailable`: the
+    receiver expects a signature, and an unsigned call would either be
+    rejected or, worse, teach it to accept unsigned ones.
+    """
+    from app.core.secrets.runtime import (
+        binding_id_from_config,
+        legacy_secret_value,
+        resolve_for_use,
+    )
+    from app.models.secret import SecretPurpose, SecretResourceType
+
+    raw = getattr(room, "git_config", None)
+    cfg: dict[str, Any] = dict(raw) if isinstance(raw, Mapping) else {}
+    try:
+        binding_id = binding_id_from_config(cfg, "deploy_hook_secret_binding_id")
+        if binding_id is not None:
+            value = await resolve_for_use(
+                db=db,
+                owner_id=room.creator_id,
+                resource_type=SecretResourceType.ROOM,
+                resource_id=room.id,
+                purpose=SecretPurpose.DEPLOY_HOOK,
+                binding_id=binding_id,
+                request_id=uuid4(),
+            )
+            return value.reveal()
+    except Exception as exc:
+        raise DeployHookKeyUnavailable(type(exc).__name__) from exc
+    if str(cfg.get("deploy_hook_secret") or "").strip():
+        legacy = legacy_secret_value(cfg, "deploy_hook_secret")
+        if legacy is None:
+            raise DeployHookKeyUnavailable("legacy_read_disabled")
+        return legacy.reveal()
+    return None
+
+
+def deploy_hook_display_url(url: str) -> str:
+    """``scheme://host/…`` — what events and logs may show of a hook URL.
+
+    Hosting deploy hooks (Vercel, Render, Netlify) carry their credential in
+    the path or the query, so the full URL is as good as a key. Events reach
+    the chat and the agents' history; only the host is safe there.
+    """
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "(invalid URL)"
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    tail = "/…" if (parts.path not in ("", "/") or parts.query) else ""
+    return f"{parts.scheme}://{host}{tail}" if host else "(invalid URL)"
 
 
 async def _collect_promoted_commits(
@@ -2531,23 +2651,45 @@ async def dispatch_deploy_hook(
 
     Called right after ``PROMOTED_TO_MAIN``. When ``git_config.deploy_hook_url``
     is set, POSTs a signed JSON payload (HMAC-SHA256 over the raw body keyed by
-    ``git_config.deploy_hook_secret``, in the ``X-Legion-Signature-256`` header)
+    the Room's ``deploy_hook`` secret, in the ``X-Legion-Signature-256`` header)
     listing the promoted commits. When ``git_config.deploy_push_main`` is true,
     also pushes ``main`` to the remote so a push-triggered pipeline runs.
 
     Best-effort: every failure is logged and reported as ``DEPLOY_HOOK_FAILED``;
     it never raises and never rolls back the promotion. Returns a summary dict.
+    Events carry only :func:`deploy_hook_display_url` of the URL.
     """
     from app.core.events import emit_event
 
     rid = room_id if isinstance(room_id, UUID) else UUID(str(room_id))
-    url, secret, push_main = _deploy_hook_config(room)
+    url, push_main = _deploy_hook_config(room)
     result: dict[str, Any] = {"posted": False, "pushed_main": False}
 
     if push_main:
         result["pushed_main"] = await _push_branch_best_effort(room_id, room, RELEASE_BRANCH)
 
     if not url:
+        return result
+
+    shown_url = deploy_hook_display_url(url)
+    try:
+        secret = await _deploy_hook_signing_key(room, db)
+    except DeployHookKeyUnavailable as exc:
+        logger.warning(
+            "dispatch_deploy_hook: signing key unavailable for room %s (%s); not calling %s",
+            room_id, exc, shown_url,
+        )
+        await emit_event(
+            room_id=rid,
+            event_type="DEPLOY_HOOK_FAILED",
+            content="Deploy hook not called: its signing secret could not be read",
+            db=db,
+            metadata={
+                "promotion_id": str(promotion.id),
+                "url": shown_url,
+                "reason": "signing_secret_unavailable",
+            },
+        )
         return result
 
     payload = {
@@ -2576,13 +2718,17 @@ async def dispatch_deploy_hook(
         status_code = resp.status_code
         ok = 200 <= status_code < 300
     except Exception as exc:
-        logger.warning("dispatch_deploy_hook: POST %s failed for room %s: %s", url, room_id, exc)
+        # The exception text may quote the URL; only its class name leaves here.
+        logger.warning(
+            "dispatch_deploy_hook: POST %s failed for room %s: %s",
+            shown_url, room_id, type(exc).__name__,
+        )
         await emit_event(
             room_id=rid,
             event_type="DEPLOY_HOOK_FAILED",
-            content=f"Deploy hook failed: {exc}",
+            content=f"Deploy hook failed: {type(exc).__name__}",
             db=db,
-            metadata={"promotion_id": str(promotion.id), "url": url},
+            metadata={"promotion_id": str(promotion.id), "url": shown_url},
         )
         return result
 
@@ -2597,7 +2743,7 @@ async def dispatch_deploy_hook(
             db=db,
             metadata={
                 "promotion_id": str(promotion.id),
-                "url": url,
+                "url": shown_url,
                 "commit_count": len(commits),
                 "pushed_main": result["pushed_main"],
             },
@@ -2608,7 +2754,7 @@ async def dispatch_deploy_hook(
             event_type="DEPLOY_HOOK_FAILED",
             content=f"Deploy hook returned HTTP {status_code}",
             db=db,
-            metadata={"promotion_id": str(promotion.id), "url": url, "status_code": status_code},
+            metadata={"promotion_id": str(promotion.id), "url": shown_url, "status_code": status_code},
         )
     logger.info(
         "dispatch_deploy_hook: room %s promotion %s → posted=%s (%s), pushed_main=%s",
@@ -2631,6 +2777,35 @@ async def _restore_working_branch(room_id: "UUID | str", branch: str) -> None:
         logger.warning(
             "resolve_promotion: could not restore HEAD to %s for room %s: %s",
             branch, room_id, exc,
+        )
+
+
+async def _catch_working_branch_up_to_release(
+    room_id: "UUID | str", working_branch: str, release_branch: str
+) -> None:
+    """Fast-forward the working branch onto the just-published ``main``.
+
+    The publication merge commit lives only on ``main``; without this every
+    publication adds one to "main on the remote has N commit(s) <working> does
+    not have yet". Never merges: when work landed on the working branch in the
+    meantime it is left as is. Best-effort: a failure is logged, never raised.
+    """
+    from app.core import workspaced_client as wsd
+
+    try:
+        result = await wsd.git_fast_forward_branch(
+            str(room_id), working_branch, f"refs/heads/{release_branch}"
+        )
+    except Exception as exc:
+        logger.warning(
+            "resolve_promotion: room %s could not fast-forward %s to %s: %s",
+            room_id, working_branch, release_branch, exc,
+        )
+        return
+    if result.get("state") not in ("fast_forwarded", "up_to_date"):
+        logger.info(
+            "resolve_promotion: room %s left %s as is (%s)",
+            room_id, working_branch, result.get("state"),
         )
 
 
@@ -2773,6 +2948,10 @@ async def resolve_promotion(
         # …and on to a task still running in the room, if HEAD was on one.
         await return_head_to_live_work(room_id, head_before, db)
         merge_sha = merge.get("sha")
+
+    await _catch_working_branch_up_to_release(
+        room_id, promotion.from_branch, promotion.to_branch
+    )
 
     promotion.state = PROMOTION_APPROVED
     promotion.merge_commit = merge_sha

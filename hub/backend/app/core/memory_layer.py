@@ -779,7 +779,7 @@ async def build_memory_layer(session: Session, db: AsyncSession) -> dict[str, An
         drafts = await _draft_candidates(room_id, getattr(session, "user_id", None))
         if drafts:
             layer["draft_candidates"] = drafts
-        room_config = await _room_config_block(room_id, db)
+        room_config = await _room_config_block(room_id, db, agent_id=agent_id)
         if room_config:
             layer["room_config"] = room_config
         return layer
@@ -795,7 +795,7 @@ async def build_memory_layer(session: Session, db: AsyncSession) -> dict[str, An
         drafts = await _draft_candidates(room_id, getattr(session, "user_id", None))
         if drafts:
             layer["draft_candidates"] = drafts
-        room_config = await _room_config_block(room_id, db)
+        room_config = await _room_config_block(room_id, db, agent_id=agent_id)
         if room_config:
             layer["room_config"] = room_config
         return layer
@@ -809,6 +809,9 @@ async def build_memory_layer(session: Session, db: AsyncSession) -> dict[str, An
             "plan_of_goal": await _plan_of_goal(goal_id, db),
             "agent_memory": await _agent_memory(room_id, cm_agent_id, db),
         }
+        cm_skills = await _cm_skills_index(cm_agent_id, db)
+        if cm_skills:
+            layer["skills"] = cm_skills
         # The board replaces the flat "last 10 tasks by updated_at" list (M2):
         # same data source, but grouped exactly as the user sees it.
         board = await _board_snapshot(room_id, db)
@@ -834,6 +837,9 @@ async def build_memory_layer(session: Session, db: AsyncSession) -> dict[str, An
             **base,
             "agent_memory": await _agent_memory(room_id, cm_agent_id, db),
         }
+        cm_skills = await _cm_skills_index(cm_agent_id, db)
+        if cm_skills:
+            layer["skills"] = cm_skills
         # Without these two bricks a p2 session knows nothing about the project
         # at all, and the only remaining source of context is the transcript of
         # the previous conversation (M1 — the reason sessions became immortal).
@@ -879,7 +885,9 @@ async def build_memory_layer(session: Session, db: AsyncSession) -> dict[str, An
             "plan_of_goal": await _plan_of_goal(goal_id, db),
             "task_data": await _task_data(task_id, db),
             "agent_memory": await _agent_memory(room_id, agent_id, db),
-            "skills": await _agent_skills(agent_id, db),
+            "skills": await _agent_skills(
+                agent_id, db, cm=getattr(session, "side", None) == "chat_master"
+            ),
         }
         handoff = await _task_handoff(task_id, db)
         if handoff:
@@ -902,7 +910,7 @@ async def build_memory_layer(session: Session, db: AsyncSession) -> dict[str, An
             if room_config:
                 result["room_config"] = room_config
         else:
-            room_config = await _room_config_block(room_id, db)
+            room_config = await _room_config_block(room_id, db, agent_id=agent_id)
             if room_config:
                 result["room_config"] = room_config
         return result
@@ -1229,6 +1237,8 @@ async def _task_data(
         "updated_at": t.updated_at.isoformat(),
         "state_history": [],  # reserved — add when state-log table is available
         "file_links": [],     # reserved — for future repo-file associations
+        # internal design notes E2: None for every ordinary task.
+        "output_schema": t.output_schema or None,
     }
 
 
@@ -1343,7 +1353,7 @@ async def _task_handoff(task_id: UUID, db: AsyncSession) -> Optional[dict[str, A
 
 
 async def _room_config_block(
-    room_id: UUID, db: AsyncSession, *, for_agent: bool = True
+    room_id: UUID, db: AsyncSession, *, for_agent: bool = True, agent_id: Optional[UUID] = None
 ) -> Optional[dict[str, Any]]:
     """Room variables (name+value) and secret names (name+scope) for the prompt.
 
@@ -1379,19 +1389,42 @@ async def _room_config_block(
         repo = await vps_deploy_key.room_repo_summary(db, room_id)
     except Exception:
         repo = None
-    if not variables and not secrets and not repo:
+    # internal design notes E3 — how this Room deploys and
+    # who may. Every Room has an answer (even "it cannot"), and that answer is
+    # what keeps a planner from promising a deploy nobody can run.
+    from app.core.deploy_profile import room_deploy_summary
+
+    deploy = await room_deploy_summary(db, room_id)
+    if not variables and not secrets and not repo and not deploy:
         return None
-    return {"variables": variables, "secrets": secrets, "repo": repo, "for_agent": for_agent}
+    block: dict[str, Any] = {"variables": variables, "secrets": secrets, "repo": repo, "for_agent": for_agent}
+    if deploy:
+        block["deploy"] = deploy
+        if agent_id is not None:
+            block["agent_id"] = str(agent_id)
+    return block
 
 
-async def _agent_skills(agent_id: UUID, db: AsyncSession) -> str:
-    from app.core.skills import resolve_agent_skills_text
+async def _cm_skills_index(agent_id: UUID, db: AsyncSession) -> str:
+    """A ChatMaster dialogue had no skills section; with SKILLS_ON_DEMAND on it
+    gets the index (its own skills plus the CM system skills)."""
+    from app.core.skills import skills_on_demand_enabled
+
+    if not skills_on_demand_enabled():
+        return ""
+    return await _agent_skills(agent_id, db, cm=True)
+
+
+async def _agent_skills(agent_id: UUID, db: AsyncSession, *, cm: bool = False) -> str:
+    """Skills section of a session with tools: the on-demand index or, with
+    SKILLS_ON_DEMAND off, every body (internal design notes E1)."""
+    from app.core.skills import resolve_agent_skills_prompt
 
     result = await db.execute(sa.select(Agent).where(Agent.id == agent_id))
     agent = result.scalars().first()
     if agent is None:
         return ""
-    return await resolve_agent_skills_text(agent, db)
+    return await resolve_agent_skills_prompt(agent, db, cm=cm)
 
 
 # ---------------------------------------------------------------------------
@@ -1497,6 +1530,11 @@ def _render_task_data(task: Optional[dict[str, Any]]) -> str:
     if task is None:
         return "## Task Data\n\n*(not found)*"
     assigned = task["assigned_agent_id"] or "*(unassigned)*"
+    required_output = ""
+    if task.get("output_schema"):
+        from app.core.task_output import render_required_output
+
+        required_output = "\n\n" + render_required_output(task["output_schema"])
     return (
         f"## Task Data\n\n"
         f"**{task['title']}** (id: `{task['id']}`)\n\n"
@@ -1506,6 +1544,7 @@ def _render_task_data(task: Optional[dict[str, Any]]) -> str:
         f"**Description / Acceptance Criteria:**\n"
         f"{task['description'] or '*(no description)*'}\n\n"
         f"**Updated:** {task['updated_at']}"
+        f"{required_output}"
     )
 
 
@@ -1693,10 +1732,13 @@ def _render_room_config(data: dict[str, Any]) -> str:
     env_name in a task description or a clarifying question to the user.
     """
     for_agent = data.get("for_agent", True)
-    lines = ["## Room variables and secrets", ""]
     variables: dict[str, str] = data.get("variables") or {}
     secrets: list[dict[str, Any]] = data.get("secrets") or []
     repo: dict[str, Any] = data.get("repo") or {}
+    deploy_lines = _render_deploy(data)
+    if not variables and not secrets and not repo:
+        return "\n".join(deploy_lines)
+    lines = ["## Room variables and secrets", ""]
 
     if repo:
         lines.append(
@@ -1737,7 +1779,21 @@ def _render_room_config(data: dict[str, Any]) -> str:
             "add them in the Room's 'Secrets & variables' tab. If this block "
             "is cut by the context budget, the room_config tool returns the same list."
         )
+    if deploy_lines:
+        lines.extend(["", *deploy_lines])
     return "\n".join(lines)
+
+
+def _render_deploy(data: dict[str, Any]) -> list[str]:
+    """The "Deploy" section (internal design notes E3), or nothing."""
+    summary = data.get("deploy")
+    if not summary:
+        return []
+    from app.core.deploy_profile import render_section
+
+    return ["## Deploy", "", *render_section(
+        summary, for_agent=data.get("for_agent", True), agent_id=data.get("agent_id")
+    )]
 
 
 def _render_draft_candidates(candidates: list[dict[str, Any]]) -> str:

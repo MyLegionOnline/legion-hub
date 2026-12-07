@@ -61,6 +61,8 @@ def _make_task(assigned_agent_id: uuid.UUID, goal_id: uuid.UUID) -> MagicMock:
     t.updated_at = datetime.now(timezone.utc)
     t.dispatch_status = DispatchStatus.READY
     t.rework_count = 0
+    # An ordinary task, not a pipeline node (internal design notes E4 skips the review).
+    t.pipeline_run_id = None
     return t
 
 

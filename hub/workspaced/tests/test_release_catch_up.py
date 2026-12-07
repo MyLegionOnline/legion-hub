@@ -189,6 +189,50 @@ def test_release_remote_status_counts_what_a_pull_brings(data_dir, remote):
     assert tr_root.exists()
 
 
+def test_working_branch_takes_the_publication_merge(data_dir, remote):
+    """Without the fast-forward every publication leaves one merge commit that
+    only ``main`` has — the panel counted them as commits to Pull."""
+    root = _room(data_dir, remote, "room-core", "core")
+    for n in range(3):
+        _commit(root, f"f{n}.py", f"{n}\n", f"feat: {n}")
+        assert _publish("room-core", root, "core", remote)["ok"]
+        result = git_ops.git_fast_forward_branch("room-core", "core", "refs/heads/main")
+        assert result["ok"] and result["state"] == "fast_forwarded", result
+
+    git_ops.git_catch_up_release("room-core", remote)
+    status = git_ops.release_remote_status("room-core", "core")
+    assert status["working_behind"] == 0
+    assert _g(root, "rev-parse", "core") == _g(root, "rev-parse", "main")
+    assert git_ops.git_current_branch("room-core") == "core"
+    assert git_ops.git_fast_forward_branch("room-core", "core", "refs/heads/main")["state"] == "up_to_date"
+
+
+def test_fast_forward_leaves_new_work_alone(data_dir, remote):
+    root = _room(data_dir, remote, "room-core", "core")
+    _commit(root, "a.py", "a\n", "feat: a")
+    assert _publish("room-core", root, "core", remote)["ok"]
+    _commit(root, "b.py", "b\n", "feat: b landed after the merge")
+    before = _g(root, "rev-parse", "core")
+
+    result = git_ops.git_fast_forward_branch("room-core", "core", "refs/heads/main")
+
+    assert result["state"] == "diverged"
+    assert _g(root, "rev-parse", "core") == before
+
+
+def test_fast_forward_moves_the_ref_when_head_is_elsewhere(data_dir, remote):
+    root = _room(data_dir, remote, "room-core", "core")
+    _commit(root, "a.py", "a\n", "feat: a")
+    assert _publish("room-core", root, "core", remote)["ok"]
+    _g(root, "checkout", "-b", "task/x")
+
+    result = git_ops.git_fast_forward_branch("room-core", "core", "refs/heads/main")
+
+    assert result["state"] == "fast_forwarded"
+    assert _g(root, "rev-parse", "core") == _g(root, "rev-parse", "main")
+    assert git_ops.git_current_branch("room-core") == "task/x"
+
+
 def test_release_remote_status_without_a_fetch(data_dir):
     git_ops.git_init("lonely")
 

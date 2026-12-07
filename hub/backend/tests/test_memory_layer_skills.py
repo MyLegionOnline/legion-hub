@@ -44,7 +44,10 @@ def _make_db_for_memory_layer(agent, skills):
 
 
 @pytest.mark.asyncio
-async def test_skills_section_present_in_cm_agent_proxy():
+async def test_skills_section_present_in_cm_agent_proxy(monkeypatch):
+    # Full bodies are the SKILLS_ON_DEMAND=off mode; the index mode is
+    # covered in test_skills_on_demand.py.
+    monkeypatch.setenv("SKILLS_ON_DEMAND", "off")
     from app.models.agent import Agent
     from app.models.skill import Skill
     from app.core.memory_layer import _agent_skills

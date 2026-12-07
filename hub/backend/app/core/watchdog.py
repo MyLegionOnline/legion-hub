@@ -188,7 +188,8 @@ async def block_stalled_task(
     task.runtime_state = "stop_requested"
     task.stop_requested_at = datetime.now(timezone.utc)
     task.stop_reason = reason
-    task.state = TaskState.BLOCKED
+    # A run failure, not a wait on someone (internal design notes E0).
+    task.state = TaskState.FAILED
     # A stalled task's dispatch_status is almost always still DISPATCHED (the
     # coroutine that would have flipped it back is exactly what stalled).
     # Leaving it there makes request_task_dispatch's idempotency check treat
@@ -213,7 +214,7 @@ async def block_stalled_task(
         metadata={"task_id": str(task.id), "reason": reason, **(extra_meta or {})},
     )
     await emit_notice(notice, task, db)
-    # §4.2: the task just went BLOCKED — one of the two Room memory triggers.
+    # §4.2: the task just went FAILED — one of the two Room memory triggers.
     await maybe_refresh_room_memory(task.room_id, db, trigger="task_blocked")
 
 
@@ -836,6 +837,37 @@ async def run_watchdog_loop(engine) -> None:
                     await run_due_auto_retries(db)
             except Exception:
                 logger.exception("watchdog: auto-retry cycle failed")
+            # Scheduled pipeline runs (internal design notes
+            # E8): due cron triggers queue their runs before the engine pass
+            # below starts them.
+            try:
+                from app.core.pipelines.triggers import fire_due_triggers
+
+                async with async_session() as db:
+                    await fire_due_triggers(db)
+            except Exception:
+                logger.exception("watchdog: pipeline trigger cycle failed")
+            # Pipeline runs first (internal design notes E3): a
+            # failed node with retries left is restarted before the skip pass
+            # would skip its dependents.
+            try:
+                from app.core.pipelines.runs import reconcile_pipeline_runs
+
+                async with async_session() as db:
+                    await reconcile_pipeline_runs(db)
+            except Exception:
+                logger.exception("watchdog: pipeline run reconcile failed")
+            # Failed/cancelled predecessors skip their waiting dependents, and
+            # a retried one brings them back (internal design notes
+            # E0). Level-triggered here so every failure path is covered
+            # within seconds without a hook in each of them.
+            try:
+                from app.core.task_deps import apply_dependency_skips
+
+                async with async_session() as db:
+                    await apply_dependency_skips(db)
+            except Exception:
+                logger.exception("watchdog: dependency skip reconcile failed")
 
     retry_worker = asyncio.create_task(retry_loop(), name="task_auto_retry")
     try:

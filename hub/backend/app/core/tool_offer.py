@@ -325,6 +325,27 @@ def enabled_groups(hints: TaskToolHints) -> frozenset[str]:
     return frozenset(groups)
 
 
+#: Groups a ChatMaster dialogue keeps behind ``load_tools``.  Its other tools
+#: stay in full (internal design notes S3); the pipeline tools
+#: are only needed when the person talks about pipelines
+#: (internal design notes E7).
+CM_DEFERRED_GROUPS = frozenset({"pipeline"})
+
+
+def cm_dialogue_offer(registry: Any, allowed: Optional[Iterable[str]]) -> Optional[ToolOffer]:
+    """Deferred tools of a ChatMaster dialogue, or None for "offer all"."""
+    if not DEFERRED_TOOLS_ENABLED:
+        return None
+    allowed_set = set(allowed) if allowed is not None else None
+    deferred = {
+        tool.name
+        for tool in registry.tools_for("cm")
+        if getattr(tool, "offer_group", None) in CM_DEFERRED_GROUPS
+        and (allowed_set is None or tool.name in allowed_set)
+    }
+    return ToolOffer(deferred=frozenset(deferred)) if deferred else None
+
+
 def mcp_schema_chars(schemas: Iterable[dict[str, Any]] | None) -> int:
     return sum(len(json.dumps(schema, ensure_ascii=False)) for schema in schemas or [])
 

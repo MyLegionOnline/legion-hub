@@ -2595,6 +2595,74 @@ def release_remote_status(room_id: str, working_branch: str) -> dict:
     }
 
 
+def _checked_out_elsewhere(root: Path, branch: str) -> bool:
+    """``branch`` is the checked-out branch of a linked worktree (not ``root``)."""
+    r = _run(["worktree", "list", "--porcelain"], cwd=root)
+    if r.returncode != 0:
+        return True  # unknown → do not touch the ref under someone's feet
+    root_real = os.path.realpath(root)
+    for block in r.stdout.replace("\r\n", "\n").split("\n\n"):
+        fields: dict[str, str] = {}
+        for line in block.strip().splitlines():
+            key, _, value = line.partition(" ")
+            fields[key] = value
+        path = fields.get("worktree")
+        if not path or os.path.realpath(path) == root_real:
+            continue
+        if fields.get("branch") == f"refs/heads/{branch}":
+            return True
+    return False
+
+
+@_serialized(busy_dict=True)
+def git_fast_forward_branch(room_id: str, branch: str, to_ref: str) -> dict:
+    """Fast-forward ``branch`` to ``to_ref`` when it is an ancestor of it; never merges.
+
+    After a publication ``main`` carries a merge commit ``branch`` (the working
+    branch) does not. Left there, every publication adds one more commit to
+    "main on the remote has N commit(s) <working> does not have yet". ``state``:
+
+    * ``up_to_date`` — both point at the same commit;
+    * ``fast_forwarded`` — ``branch`` moved to ``to_ref``;
+    * ``diverged`` — ``branch`` has commits ``to_ref`` lacks (work landed after
+      the merge); left alone;
+    * ``checked_out_elsewhere`` — a task worktree has ``branch`` checked out;
+      left alone;
+    * ``missing`` — either ref does not resolve.
+    """
+    root = _workspace_root(room_id)
+    if not (root / ".git").is_dir():
+        return {"ok": False, "state": "no_repo", "error": "no git repo"}
+    branch_sha = _commit_sha(root, f"refs/heads/{branch}")
+    target_sha = _commit_sha(root, to_ref)
+    result = {"ok": True, "branch_sha": branch_sha, "target_sha": target_sha}
+    if branch_sha is None or target_sha is None:
+        return {**result, "state": "missing"}
+    if branch_sha == target_sha:
+        return {**result, "state": "up_to_date"}
+    if not _is_ancestor(root, branch_sha, target_sha):
+        return {**result, "state": "diverged"}
+
+    if git_current_branch(room_id) == branch:
+        ff = _run(["merge", "--ff-only", target_sha], cwd=root)
+        chown_workspace_tree(room_id)
+    elif _checked_out_elsewhere(root, branch):
+        return {**result, "state": "checked_out_elsewhere"}
+    else:
+        ff = _run(["update-ref", f"refs/heads/{branch}", target_sha, branch_sha], cwd=root)
+    if ff.returncode != 0:
+        logger.warning(
+            "git_fast_forward_branch: %s → %s failed for room %s: %s",
+            branch, to_ref, room_id, ff.stderr[:300],
+        )
+        return {**result, "ok": False, "state": "ff_failed", "error": ff.stderr[:300]}
+    logger.info(
+        "git_fast_forward_branch: room %s %s %s → %s",
+        room_id, branch, branch_sha[:8], target_sha[:8],
+    )
+    return {**result, "state": "fast_forwarded", "branch_sha": target_sha}
+
+
 # ── Divergence review (internal design notes Stage 1) ────────────────────
 
 # Caps on what a divergence report carries into the ChatMaster turn — a large

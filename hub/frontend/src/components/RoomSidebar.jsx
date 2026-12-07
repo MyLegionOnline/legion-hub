@@ -8,6 +8,7 @@ import { RepoPanel } from './RepoPanel';
 import { GoalsPanel } from './GoalsPanel';
 import { GitPanel } from './GitPanel';
 import { RoomMcpPanel } from './RoomMcpPanel';
+import { ROOM_MCP_SECTION_ID } from './DeploySettings';
 import { describeStatus, useTicker, BUSY_KINDS } from '../hooks/useAgentStatuses';
 import { AgentAvatarSlot } from '../lib/AgentAvatar';
 
@@ -666,7 +667,7 @@ export function RoomSidebar({ room, token, user, taskRefreshKey = 0, goalRefresh
 
         {/* ── MCP Servers ── */}
         {realRoomId && (
-          <section>
+          <section id={ROOM_MCP_SECTION_ID}>
             {sectionTitle('MCP servers')}
             <RoomMcpPanel roomId={realRoomId} token={token} user={user} roomAgents={roomAgents} />
           </section>

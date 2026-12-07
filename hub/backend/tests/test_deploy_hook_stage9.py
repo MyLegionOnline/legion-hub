@@ -1,8 +1,10 @@
 """Stage 9 of internal design notes — post-promotion deploy hook.
 
 Covers ``room_git_flow``:
-  * ``_deploy_hook_config`` reads ``deploy_hook_url`` / ``deploy_hook_secret`` /
-    ``deploy_push_main`` from ``git_config`` (all opt-in);
+  * ``_deploy_hook_config`` reads ``deploy_hook_url`` / ``deploy_push_main``
+    from ``git_config`` (both opt-in); the signing key is a ``deploy_hook``
+    SecretStore binding (internal design notes E1), the old
+    plain-text ``deploy_hook_secret`` only through the legacy fallback;
   * ``_collect_promoted_commits`` asks ``workspaced`` for ``main..dev`` and is
     fail-open on a transport error;
   * ``dispatch_deploy_hook``:
@@ -26,6 +28,8 @@ from uuid import uuid4
 import pytest
 
 from app.core import room_git_flow
+from app.core.secrets.crypto import SecretValue
+from app.models.secret import SecretPurpose
 
 
 class _FakeDB:
@@ -102,20 +106,30 @@ def _patch_client(monkeypatch, **kw):
     )
 
 
+def _room(git_config):
+    return SimpleNamespace(id=uuid4(), creator_id=uuid4(), git_config=git_config)
+
+
+def _bound_key(monkeypatch, value=None, *, error=None):
+    """Stand in for the SecretStore: the bound key resolves to ``value``."""
+    m = AsyncMock(side_effect=error) if error else AsyncMock(return_value=SecretValue(value))
+    monkeypatch.setattr("app.core.secrets.runtime.resolve_for_use", m)
+    return m
+
+
 # ── _deploy_hook_config ─────────────────────────────────────────────────────
 
 def test_deploy_hook_config_defaults_off():
-    assert room_git_flow._deploy_hook_config(SimpleNamespace(git_config={})) == (None, None, False)
-    assert room_git_flow._deploy_hook_config(SimpleNamespace(git_config=None)) == (None, None, False)
+    assert room_git_flow._deploy_hook_config(SimpleNamespace(git_config={})) == (None, False)
+    assert room_git_flow._deploy_hook_config(SimpleNamespace(git_config=None)) == (None, False)
 
 
 def test_deploy_hook_config_reads_values():
     room = SimpleNamespace(git_config={
         "deploy_hook_url": " https://ci.example/hook ",
-        "deploy_hook_secret": "s3cr3t",
         "deploy_push_main": True,
     })
-    assert room_git_flow._deploy_hook_config(room) == ("https://ci.example/hook", "s3cr3t", True)
+    assert room_git_flow._deploy_hook_config(room) == ("https://ci.example/hook", True)
 
 
 # ── _collect_promoted_commits ──────────────────────────────────────────────
@@ -160,9 +174,11 @@ async def test_dispatch_no_url_is_noop(monkeypatch, emit):
 @pytest.mark.asyncio
 async def test_dispatch_posts_signed_payload(monkeypatch, emit):
     _patch_client(monkeypatch, status_code=202)
-    room = SimpleNamespace(git_config={
+    resolve = _bound_key(monkeypatch, "topsecret")
+    binding_id = uuid4()
+    room = _room({
         "deploy_hook_url": "https://ci.example/hook",
-        "deploy_hook_secret": "topsecret",
+        "deploy_hook_secret_binding_id": str(binding_id),
     })
     commits = [{"sha": "a" * 40, "short_sha": "aaaaaaaa", "message": "feat", "author": "x", "timestamp": "t"}]
     promo = _promo()
@@ -185,6 +201,10 @@ async def test_dispatch_posts_signed_payload(monkeypatch, emit):
     assert payload["task_ids"] == ["t1", "t2"]
 
     assert "DEPLOY_TRIGGERED" in _types(emit)
+    kw = resolve.await_args.kwargs
+    assert kw["purpose"] == SecretPurpose.DEPLOY_HOOK
+    assert kw["binding_id"] == binding_id
+    assert kw["resource_id"] == room.id and kw["owner_id"] == room.creator_id
 
 
 @pytest.mark.asyncio
@@ -230,6 +250,84 @@ async def test_dispatch_push_main(monkeypatch, emit):
 
     assert out["pushed_main"] is True
     assert push.await_args.args[2] == "main"
+
+
+# ── signing key: binding, legacy fallback, unreadable key (E1) ─────────────
+
+@pytest.mark.asyncio
+async def test_dispatch_signs_with_legacy_key_while_fallback_allowed(monkeypatch, emit):
+    _patch_client(monkeypatch)
+    monkeypatch.setattr("app.core.secrets.runtime.allow_legacy_secret_read", lambda: True)
+    room = _room({"deploy_hook_url": "https://ci.example/hook", "deploy_hook_secret": "old"})
+
+    out = await room_git_flow.dispatch_deploy_hook(str(uuid4()), room, _promo(), [], _FakeDB())
+
+    call = _FakeClient.last.calls[0]
+    expected = "sha256=" + hmac.new(b"old", call["content"], hashlib.sha256).hexdigest()
+    assert call["headers"]["X-Legion-Signature-256"] == expected
+    assert out["posted"] is True
+
+
+@pytest.mark.asyncio
+async def test_dispatch_skips_when_legacy_key_cannot_be_read(monkeypatch, emit):
+    """Strict mode: a configured key that cannot be read never becomes an unsigned call."""
+    _FakeClient.last = None
+    _patch_client(monkeypatch)
+    monkeypatch.setattr("app.core.secrets.runtime.allow_legacy_secret_read", lambda: False)
+    room = _room({"deploy_hook_url": "https://ci.example/hook", "deploy_hook_secret": "old"})
+
+    out = await room_git_flow.dispatch_deploy_hook(str(uuid4()), room, _promo(), [], _FakeDB())
+
+    assert out == {"posted": False, "pushed_main": False}
+    assert _FakeClient.last is None
+    failed = emit.await_args_list[-1].kwargs
+    assert failed["event_type"] == "DEPLOY_HOOK_FAILED"
+    assert failed["metadata"]["reason"] == "signing_secret_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_dispatch_skips_when_bound_key_fails(monkeypatch, emit):
+    _FakeClient.last = None
+    _patch_client(monkeypatch)
+    _bound_key(monkeypatch, error=RuntimeError("revoked"))
+    room = _room({
+        "deploy_hook_url": "https://ci.example/hook",
+        "deploy_hook_secret_binding_id": str(uuid4()),
+    })
+
+    out = await room_git_flow.dispatch_deploy_hook(str(uuid4()), room, _promo(), [], _FakeDB())
+
+    assert out["posted"] is False
+    assert _FakeClient.last is None
+    assert _types(emit) == ["DEPLOY_HOOK_FAILED"]
+
+
+# ── the hook URL stays out of events (E1) ───────────────────────────────────
+
+@pytest.mark.parametrize("url, shown", [
+    ("https://api.vercel.com/v1/integrations/deploy/prj_x/KEY", "https://api.vercel.com/…"),
+    ("https://api.render.com/deploy/srv-1?key=KEY", "https://api.render.com/…"),
+    ("https://ci.example", "https://ci.example"),
+    ("http://localhost:8080/hook", "http://localhost:8080/…"),
+    ("not a url", "(invalid URL)"),
+])
+def test_display_url_hides_path_and_query(url, shown):
+    assert room_git_flow.deploy_hook_display_url(url) == shown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code, boom", [(202, False), (500, False), (None, True)])
+async def test_events_never_carry_the_full_hook_url(monkeypatch, emit, status_code, boom):
+    _patch_client(monkeypatch, status_code=status_code or 200, boom=boom)
+    url = "https://api.render.com/deploy/srv-1?key=SECRETKEY"
+    room = _room({"deploy_hook_url": url})
+
+    await room_git_flow.dispatch_deploy_hook(str(uuid4()), room, _promo(), [], _FakeDB())
+
+    assert emit.await_args_list
+    for call in emit.await_args_list:
+        assert "SECRETKEY" not in repr(call.kwargs)
+        assert call.kwargs["metadata"]["url"] == "https://api.render.com/…"
 
 
 # ── resolve_promotion wiring ───────────────────────────────────────────────

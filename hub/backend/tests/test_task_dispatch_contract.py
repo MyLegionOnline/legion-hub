@@ -12,7 +12,7 @@ introduced had no direct coverage. This file targets exactly that gap:
 - `handle_task_created`'s atomic claim: the losing side of a concurrent
   READY→DISPATCHED race must create nothing.
 - `_emit_dispatch_failed` resetting dispatch_status back to READY (and
-  demoting a stuck IN_PROGRESS to BLOCKED) so a failed claim is retryable
+  demoting a stuck IN_PROGRESS to FAILED) so a failed claim is retryable
   instead of stranded as "assigned + dispatched" forever — and that a task
   recovered this way is genuinely re-dispatchable again.
 - The idempotent manual `Start` branch in `change_task_state` added in
@@ -257,7 +257,7 @@ class TestEmitDispatchFailedRecovery:
             await _emit_dispatch_failed(task, task.room_id, "no_chat_master", db, run_id="run-1")
 
         assert task.dispatch_status == DispatchStatus.READY
-        assert task.state == TaskState.BLOCKED
+        assert task.state == TaskState.FAILED
         db.commit.assert_awaited_once()
         mock_emit.assert_awaited_once()
         kwargs = mock_emit.await_args.kwargs

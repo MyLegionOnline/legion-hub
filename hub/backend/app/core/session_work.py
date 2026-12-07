@@ -56,7 +56,7 @@ _OPEN_TASK_STATES = frozenset({"in_progress", "waiting_review", "blocked"})
 # abandoned) and nothing will ever read it again. A ``user_agent_p1`` dialogue
 # the router attached to such a task must not write on that branch — the work
 # would sit there unseen, with no task of its own and no Gate 1.
-_CLOSED_TASK_STATES = frozenset({"completed", "cancelled", "continued", "rejected"})
+_CLOSED_TASK_STATES = frozenset({"completed", "cancelled", "continued", "rejected", "skipped"})
 _CLOSED_GOAL_STATES = frozenset({"completed", "cancelled"})
 
 

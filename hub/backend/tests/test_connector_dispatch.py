@@ -396,7 +396,7 @@ async def test_connector_offline_timeout_fails_dispatch_and_resets_to_ready():
         async for db in get_session():
             task = await db.get(Task, task_id)
             assert task.dispatch_status == DispatchStatus.READY
-            assert task.state == TaskState.BLOCKED
+            assert task.state == TaskState.FAILED
 
             sessions = (
                 await db.execute(

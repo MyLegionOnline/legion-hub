@@ -16,6 +16,8 @@ class UserUpdate(BaseModel):
     email: Optional[EmailStr] = None
     password: Optional[str] = None
     two_factor_enabled: Optional[bool] = None
+    # IANA time zone ("Europe/Berlin"); "" resets to UTC (internal design notes R17).
+    timezone: Optional[str] = None
 
 class UserOut(UserBase):
     id: UUID
@@ -23,6 +25,7 @@ class UserOut(UserBase):
     two_factor_enabled: bool
     legion_account_id: Optional[UUID] = None
     is_owner: bool = False
+    timezone: Optional[str] = None
 
     class Config:
         from_attributes = True

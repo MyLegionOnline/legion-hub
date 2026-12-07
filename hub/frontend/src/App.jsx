@@ -22,7 +22,11 @@ import { DEFAULT_AUTO_RETRY_MAX } from './lib/autoRetry';
 import { TaskBoardTab } from './components/TaskBoardTab';
 import { WorkspaceTab } from './components/WorkspaceTab';
 import { BrowserTab } from './components/BrowserTab';
+import { PipelinesTab } from './components/PipelinesTab';
+import { OPEN_ROOM_TAB_EVENT } from './lib/pipelineUi';
+import { pt } from './lib/pipelinesI18n';
 import { RoomSecretsPanel } from './components/RoomSecretsPanel';
+import { OPEN_ROOM_SECRETS_EVENT } from './components/DeploySettings';
 import { useAgentStatuses } from './hooks/useAgentStatuses';
 import { useUserEvents } from './hooks/useUserEvents';
 import { useIsMobile } from './hooks/useIsMobile';
@@ -69,7 +73,31 @@ function App() {
   const toggleTheme = () => setTheme(t => t === 'dark' ? 'light' : 'dark');
 
   const [tab, setTab] = useState('chats');
-  const [roomTab, setRoomTab] = useState('chat'); // 'chat' | 'sessions' | 'board' | 'workspace' | 'browser'
+  const [roomTab, setRoomTab] = useState('chat'); // 'chat' | 'sessions' | 'board' | 'workspace' | 'browser' | 'pipelines' | 'secrets'
+  // Which section "Secrets and variables" opens on; set by a deploy "Fix" link
+  // (internal design notes E2), cleared on a plain tab click.
+  const [secretsSection, setSecretsSection] = useState(null);
+  useEffect(() => {
+    const open = (e) => {
+      setSecretsSection(e.detail?.section || null);
+      setRoomTab('secrets');
+    };
+    window.addEventListener(OPEN_ROOM_SECRETS_EVENT, open);
+    return () => window.removeEventListener(OPEN_ROOM_SECRETS_EVENT, open);
+  }, []);
+  // Pipelines (internal design notes E6): chat cards and the
+  // run view switch tabs; a pipeline/run id focuses the Pipelines tab.
+  const [pipelinesFocus, setPipelinesFocus] = useState(null);
+  useEffect(() => {
+    const open = (e) => {
+      const { tab: target, pipelineId, runId } = e.detail || {};
+      if (!target) return;
+      if (target === 'pipelines' && pipelineId) setPipelinesFocus({ pipelineId, runId: runId || null, at: Date.now() });
+      setRoomTab(target);
+    };
+    window.addEventListener(OPEN_ROOM_TAB_EVENT, open);
+    return () => window.removeEventListener(OPEN_ROOM_TAB_EVENT, open);
+  }, []);
   const [pullConflictFocus, setPullConflictFocus] = useState(null);
   const [workspaceDiffBranch, setWorkspaceDiffBranch] = useState(null);
   const [workspaceDiffBase, setWorkspaceDiffBase] = useState(null);
@@ -992,10 +1020,10 @@ function App() {
           className="flex-shrink-0 flex border-b overflow-x-auto"
           style={{ borderColor: 'var(--border)', background: 'var(--bg-panel)', scrollbarWidth: 'none' }}
         >
-          {[{ id: 'chat', label: 'Chat' }, { id: 'sessions', label: 'Sessions' }, { id: 'board', label: 'Board' }, { id: 'workspace', label: 'Workspace' }, { id: 'browser', label: 'Browser' }, { id: 'secrets', label: 'Secrets and variables' }].map(t => (
+          {[{ id: 'chat', label: 'Chat' }, { id: 'sessions', label: 'Sessions' }, { id: 'board', label: 'Board' }, { id: 'workspace', label: 'Workspace' }, { id: 'browser', label: 'Browser' }, { id: 'pipelines', label: pt('tab') }, { id: 'secrets', label: 'Secrets and variables' }].map(t => (
             <button
               key={t.id}
-              onClick={() => setRoomTab(t.id)}
+              onClick={() => { setSecretsSection(null); setRoomTab(t.id); }}
               className="px-3 md:px-5 py-2.5 text-sm font-medium transition-colors relative whitespace-nowrap flex-shrink-0"
               style={{
                 color: roomTab === t.id ? 'var(--accent)' : 'var(--text-secondary)',
@@ -1076,10 +1104,16 @@ function App() {
             />
           </div>
         )}
+        {roomTab === 'pipelines' && (
+          <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
+            <PipelinesTab key={selectedRoom.id} room={selectedRoom} token={token} focus={pipelinesFocus} />
+          </div>
+        )}
         {roomTab === 'secrets' && (
           <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
             <RoomSecretsPanel
-              key={selectedRoom.id} room={selectedRoom} token={token}
+              key={`${selectedRoom.id}-${secretsSection || ''}`} room={selectedRoom} token={token}
+              initialSection={secretsSection}
               onRoomChange={(patch) => {
                 const id = selectedRoom.id;
                 setSelectedRoom(prev => (prev && prev.id === id ? { ...prev, ...patch } : prev));

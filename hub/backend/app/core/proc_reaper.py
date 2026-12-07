@@ -35,7 +35,7 @@ OWNER_ENV = "LEGION_PROC_OWNER"
 NO_RUN = "-"
 SCHEDULE_DELAY_SEC = 2.0
 
-_TERMINAL_STATES = {"completed", "cancelled", "continued", "rejected"}
+_TERMINAL_STATES = {"completed", "cancelled", "continued", "rejected", "skipped"}
 _LIVE_RUNTIME = {"running", "stop_requested"}
 
 

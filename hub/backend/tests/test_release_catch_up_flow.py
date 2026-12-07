@@ -76,7 +76,9 @@ def _stub_wsd(monkeypatch, *, catch_up=None, report=None, diff=" core.py | 1 +\n
     monkeypatch.setattr("app.core.workspaced_client.git_diff_workspace", diff_mock)
     monkeypatch.setattr("app.core.workspaced_client.merge_workspace_branch", merge)
     monkeypatch.setattr("app.core.workspaced_client.create_workspace_branch", AsyncMock())
-    return SimpleNamespace(catch=catch, divergence=divergence, diff=diff_mock, merge=merge)
+    ff = AsyncMock(return_value={"ok": True, "state": "fast_forwarded"})
+    monkeypatch.setattr("app.core.workspaced_client.git_fast_forward_branch", ff)
+    return SimpleNamespace(catch=catch, divergence=divergence, diff=diff_mock, merge=merge, ff=ff)
 
 
 def _types(emit) -> list[str]:
@@ -242,6 +244,10 @@ async def test_approve_merges_after_catching_up(monkeypatch, _stubs):
     assert result["ok"] is True and promo.state == "approved"
     w.catch.assert_awaited_once()
     w.merge.assert_awaited_once()
+    # The publication merge commit is brought onto the working branch, so the
+    # Git panel does not count it as "main has N commits core does not have".
+    w.ff.assert_awaited_once()
+    assert w.ff.await_args.args[1:] == ("core", "refs/heads/main")
 
 
 @pytest.mark.asyncio
@@ -256,6 +262,30 @@ async def test_pr_backed_approve_skips_the_local_check(monkeypatch):
     assert result["ok"] is True
     w.catch.assert_not_awaited()
     w.divergence.assert_not_awaited()
+    w.ff.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_approve_survives_a_failed_fast_forward(monkeypatch):
+    w = _stub_wsd(monkeypatch)
+    w.ff.side_effect = RuntimeError("workspaced down")
+    promo = _promo()
+
+    result = await room_git_flow.resolve_promotion(str(uuid4()), promo, _FakeDB(), decision="approve")
+
+    assert result["ok"] is True and promo.state == "approved"
+
+
+@pytest.mark.asyncio
+async def test_conflicted_approve_does_not_fast_forward(monkeypatch):
+    w = _stub_wsd(monkeypatch)
+    w.merge.return_value = {"ok": False, "conflict": True}
+    monkeypatch.setattr(room_git_flow, "return_head_to_live_work", AsyncMock())
+
+    result = await room_git_flow.resolve_promotion(str(uuid4()), _promo(), _FakeDB(), decision="approve")
+
+    assert result["ok"] is False
+    w.ff.assert_not_awaited()
 
 
 # ── Git panel state ─────────────────────────────────────────────────────────

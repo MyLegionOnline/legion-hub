@@ -34,7 +34,7 @@ def test_manifest_lists_every_shipped_skill_and_the_three_defaults():
     manifest = bundled_skills.load_manifest()
     assert [s.slug for s in manifest] == [
         "skill-arch", "skill-coder", "skill-writer",
-        "skill-vps-deploy",
+        "skill-vps-deploy", "skill-pipeline-builder",
     ]
     assert bundled_skills.bundled_default_slugs() == [
         "skill-arch", "skill-coder", "skill-writer",

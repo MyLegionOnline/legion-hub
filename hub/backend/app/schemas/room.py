@@ -25,6 +25,15 @@ def _normalize_git_config(value):
     return value
 
 
+def _validate_deploy_settings(value):
+    """internal design notes E1 — the deploy keys of a write."""
+    if isinstance(value, dict):
+        from app.core.deploy_profile import validate_deploy_settings
+
+        return validate_deploy_settings(value)
+    return value
+
+
 class RoomBase(BaseModel):
     name: str
     type: str = "group"
@@ -52,6 +61,11 @@ class RoomBase(BaseModel):
 class RoomCreate(RoomBase):
     user_ids: List[UUID] = []
     agent_ids: List[UUID] = []
+
+    @field_validator("git_config")
+    @classmethod
+    def validate_deploy_settings(cls, value: Dict[str, Any]) -> Dict[str, Any]:
+        return _validate_deploy_settings(value)
 
     @model_validator(mode="after")
     def validate_direct_room(self) -> "RoomCreate":
@@ -99,7 +113,9 @@ class RoomUpdate(BaseModel):
     @field_validator("git_config")
     @classmethod
     def normalize_repo_url(cls, value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        return _normalize_git_config(value) if value is not None else value
+        if value is None:
+            return value
+        return _validate_deploy_settings(_normalize_git_config(value))
 
 
 class RoomStateUpdate(BaseModel):
@@ -135,7 +151,14 @@ class RoomOut(RoomBase):
     @field_validator("coordinator_config", "git_config", mode="before")
     @classmethod
     def sanitize_legacy_config(cls, value: Dict[str, Any]) -> Dict[str, Any]:
-        return sanitize_response(value or {})
+        cleaned = sanitize_response(value or {})
+        # internal design notes E2 — a hosting deploy hook
+        # carries its credential in the URL; the browser gets the host only.
+        if isinstance(cleaned, dict) and cleaned.get("deploy_hook_url"):
+            from app.core.room_git_flow import deploy_hook_display_url
+
+            cleaned = {**cleaned, "deploy_hook_url": deploy_hook_display_url(str(cleaned["deploy_hook_url"]))}
+        return cleaned
 
     class Config:
         from_attributes = True

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Plus, ChevronDown, ChevronRight, Circle, Clock, CheckCircle2,
-  AlertCircle, Ban, XCircle, Loader2, RefreshCw, User2, Bot, RotateCcw, ListChecks,
+  AlertCircle, Ban, XCircle, SkipForward, Loader2, RefreshCw, User2, Bot, RotateCcw, ListChecks,
   MessageSquarePlus,
 } from 'lucide-react';
 import { describeStatus, useTicker, BUSY_KINDS } from '../hooks/useAgentStatuses';
@@ -13,7 +13,7 @@ import { NOT_IN_ROOM_LABEL, onRoomAgentsChanged } from '../lib/roomAgents';
 
 // which task states the retry endpoint accepts (mirrors backend RETRYABLE_STATES)
 // eslint-disable-next-line react-refresh/only-export-components -- shared constant, also imported by TaskBoardTab.
-export const RETRYABLE_STATES = ['assigned', 'in_progress', 'blocked', 'pausing', 'paused', 'rejected'];
+export const RETRYABLE_STATES = ['assigned', 'in_progress', 'blocked', 'failed', 'pausing', 'paused', 'rejected'];
 
 // ── runtime status (internal design notes, part 3, stage 5) ─────────────
 // task.runtime_status is derived server-side from dispatch_status/run_id/open
@@ -312,7 +312,7 @@ async function failedStateChange(res) {
 // flow only reaches Completed through Review; this is the escape hatch for a
 // task the workflow left hanging while the work was in fact finished.
 const MANUAL_COMPLETE_STATES = new Set([
-  'assigned', 'in_progress', 'pausing', 'paused', 'resuming', 'blocked',
+  'assigned', 'in_progress', 'pausing', 'paused', 'resuming', 'blocked', 'failed',
   // A handed-off task: the card shows "Continued" and used to offer nothing at
   // all, so a chain started by mistake could not be stopped from the board.
   'continued',
@@ -349,7 +349,9 @@ const STATE_META = {
   resuming:         { label: 'Resuming',        color: '#60a5fa',            icon: <Loader2 size={10} /> },
   waiting_review:   { label: 'Review',          color: '#fbbf24',            icon: <AlertCircle size={10} /> },
   blocked:          { label: 'Blocked',         color: '#f87171',            icon: <AlertCircle size={10} /> },
+  failed:           { label: 'Failed',          color: '#ef4444',            icon: <XCircle size={10} /> },
   completed:        { label: 'Completed',       color: '#34d399',            icon: <CheckCircle2 size={10} /> },
+  skipped:          { label: 'Skipped',         color: 'var(--text-muted)',  icon: <SkipForward size={10} /> },
   cancelled:        { label: 'Cancelled',       color: 'var(--text-muted)',  icon: <Ban size={10} /> },
   continued:        { label: 'Continued',       color: '#38bdf8',            icon: <ChevronRight size={10} /> },
 };
@@ -369,6 +371,10 @@ const USER_TRANSITIONS = {
   resuming:         [],
   waiting_review:   [{ state: 'in_progress', label: 'Back to Work' }, { state: 'completed', label: 'Complete' }],
   blocked:          [{ state: 'in_progress', label: 'Unblock' }, { state: 'cancelled', label: 'Cancel' }],
+  // A failed task restarts through Retry (canRetryTask); here only Cancel.
+  failed:           [{ state: 'cancelled', label: 'Cancel' }],
+  // Comes back by itself when the failed predecessor is retried.
+  skipped:          [{ state: 'cancelled', label: 'Cancel' }],
   rejected:         [],
   completed:        [],
   cancelled:        [],
@@ -563,8 +569,8 @@ function TaskRow({ task, roomId, token, agents, onRefresh, liveStatus }) {
         <CheckpointBadge task={task} />
         <OriginBadge origin={task.origin} />
         <RequirementCodesChip covered={task.covered_requirements} />
-        {(task.state === 'waiting_review' || task.state === 'blocked') && <RiskBadge risk={task.risk} />}
-        {(task.state === 'waiting_review' || task.state === 'blocked') && task.ci_status && <CiBadge status={task.ci_status} />}
+        {(task.state === 'waiting_review' || task.state === 'blocked' || task.state === 'failed') && <RiskBadge risk={task.risk} />}
+        {(task.state === 'waiting_review' || task.state === 'blocked' || task.state === 'failed') && task.ci_status && <CiBadge status={task.ci_status} />}
         <RuntimeBadge task={task} />
         {liveStatus && RUNTIME_ACTIVE.has(runtimeStatus) && <TaskLiveBadge entry={liveStatus} />}
         {task.runtime_state === 'stop_requested' && (
@@ -614,7 +620,7 @@ function TaskRow({ task, roomId, token, agents, onRefresh, liveStatus }) {
           />
 
           {/* internal design notes Stage 8 — Gate 1 result + trivial auto-merge */}
-          {(task.state === 'waiting_review' || task.state === 'blocked') && (task.risk || task.ci_status) && (
+          {(task.state === 'waiting_review' || task.state === 'blocked' || task.state === 'failed') && (task.risk || task.ci_status) && (
             <div className="flex flex-wrap items-center gap-1.5">
               <RiskBadge risk={task.risk} />
               <CiBadge
@@ -946,7 +952,7 @@ export function TaskPanel({ roomId, token, roomAgents = [], refreshKey = 0, task
   useEffect(() => onRoomAgentsChanged(roomId, load), [roomId, load]);
 
   const FILTERS = [
-    { key: 'active',    label: 'Active',    fn: t => !['completed','cancelled','rejected'].includes(t.state) },
+    { key: 'active',    label: 'Active',    fn: t => !['completed','cancelled','rejected','skipped'].includes(t.state) },
     { key: 'completed', label: 'Done',      fn: t => t.state === 'completed' },
     { key: 'all',       label: 'All',       fn: () => true },
   ];

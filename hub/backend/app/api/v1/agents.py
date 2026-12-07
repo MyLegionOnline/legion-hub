@@ -170,6 +170,13 @@ async def _delete_agent_dependents(db: AsyncSession, agent_id: UUID) -> None:
         )
     )
     await db.execute(delete(RoomAgentLink).where(RoomAgentLink.agent_id == agent_id))
+    # A deleted agent leaves its pipeline roles unbound (internal design notes E3).
+    from sqlalchemy import update as _update
+    from app.models.pipeline import PipelineRole
+
+    await db.execute(
+        _update(PipelineRole).where(PipelineRole.agent_id == agent_id).values(agent_id=None)
+    )
 
     # internal design notes stage 3: purge the agent's avatar before the agent
     # row goes away. The DB cascade (stage 1 migration) would drop the

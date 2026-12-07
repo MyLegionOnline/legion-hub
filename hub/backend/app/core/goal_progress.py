@@ -26,7 +26,12 @@ logger = logging.getLogger(__name__)
 # so the goal still waits for it. Left out, the stale source card wedged its
 # goal in ACTIVE forever — the goal gate never opened and goal/<id> was never
 # merged into the working branch.
-_TERMINAL_STATES = {TaskState.COMPLETED, TaskState.CANCELLED, TaskState.CONTINUED}
+# SKIPPED counts too: the task never ran because a predecessor did not finish
+# (internal design notes E0); left out, the goal of a cancelled
+# branch never completed.
+_TERMINAL_STATES = {
+    TaskState.COMPLETED, TaskState.CANCELLED, TaskState.CONTINUED, TaskState.SKIPPED,
+}
 
 
 async def maybe_complete_goal(goal_id: UUID, room_id: UUID, db: AsyncSession) -> bool:

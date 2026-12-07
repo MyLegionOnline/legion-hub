@@ -374,6 +374,23 @@ END $$""",
     "ALTER TYPE taskstate ADD VALUE IF NOT EXISTS 'PAUSING'",
     "ALTER TYPE taskstate ADD VALUE IF NOT EXISTS 'PAUSED'",
     "ALTER TYPE taskstate ADD VALUE IF NOT EXISTS 'RESUMING'",
+    # internal design notes E0: FAILED (a run failed) is split
+    # from BLOCKED (waiting on someone); SKIPPED marks a task whose
+    # predecessor failed, so it no longer waits forever.
+    "ALTER TYPE taskstate ADD VALUE IF NOT EXISTS 'FAILED'",
+    "ALTER TYPE taskstate ADD VALUE IF NOT EXISTS 'SKIPPED'",
+    "ALTER TABLE task ADD COLUMN IF NOT EXISTS skipped_from VARCHAR(32)",
+    # internal design notes E2: structured task output checked against a schema.
+    "ALTER TABLE task ADD COLUMN IF NOT EXISTS output_schema JSONB",
+    "ALTER TABLE task ADD COLUMN IF NOT EXISTS output JSONB",
+    # internal design notes E3: a task that is a node of a pipeline run
+    # (pipeline_def / pipeline_version / pipeline_role / pipeline_run come
+    # from create_all).
+    "ALTER TABLE task ADD COLUMN IF NOT EXISTS pipeline_run_id UUID REFERENCES pipeline_run(id)",
+    "ALTER TABLE task ADD COLUMN IF NOT EXISTS pipeline_node_key VARCHAR(40)",
+    "ALTER TABLE task ADD COLUMN IF NOT EXISTS pipeline_item_index INTEGER",
+    "ALTER TABLE task ADD COLUMN IF NOT EXISTS pipeline_rendered_at TIMESTAMPTZ",
+    "CREATE INDEX IF NOT EXISTS ix_task_pipeline_run_id ON task(pipeline_run_id) WHERE pipeline_run_id IS NOT NULL",
     "ALTER TABLE task ADD COLUMN IF NOT EXISTS continuation_of_task_id UUID REFERENCES task(id)",
     "CREATE INDEX IF NOT EXISTS ix_task_continuation_of ON task(continuation_of_task_id) WHERE continuation_of_task_id IS NOT NULL",
     """CREATE TABLE IF NOT EXISTS task_handoff (
@@ -1313,6 +1330,9 @@ END $$""",
     # ── internal design notes stage 13: erasing a user's data ─────────────────────
     # user_erasure itself comes from create_all.
     'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS erased_at TIMESTAMPTZ',
+    # ── internal design notes E8: the user's time zone (R17) ──
+    # IANA name; NULL = UTC. pipeline_trigger itself comes from create_all.
+    'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS timezone VARCHAR(64)',
     # ── internal design notes §3.0: a default MCP is a ──
     # room_mcp_server row in every room, not a ledger lookup. Before this,
     # room_mcp_tools also accepted any MCP whose Market item was in

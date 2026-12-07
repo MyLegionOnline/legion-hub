@@ -60,6 +60,7 @@ from app.core.room_git_flow import (
     SESSION_BRANCH_PREFIX,
     TASK_BRANCH_PREFIX,
     GOAL_BRANCH_PREFIX,
+    PIPELINE_BRANCH_PREFIX,
 )
 from app.core.secrets.runtime import binding_id_from_config, legacy_secret_value, resolve_for_use
 from app.core.secrets.service import SecretResourceAccessDenied
@@ -86,9 +87,11 @@ logger = logging.getLogger(__name__)
 _ACTIVE_TASK_STATES = {
     TaskState.ASSIGNED, TaskState.IN_PROGRESS,
     TaskState.PAUSING, TaskState.PAUSED, TaskState.RESUMING,
-    TaskState.WAITING_REVIEW, TaskState.BLOCKED,
+    TaskState.WAITING_REVIEW, TaskState.BLOCKED, TaskState.FAILED,
 }
-_TERMINAL_TASK_STATES = {TaskState.COMPLETED, TaskState.CANCELLED, TaskState.CONTINUED}
+_TERMINAL_TASK_STATES = {
+    TaskState.COMPLETED, TaskState.CANCELLED, TaskState.CONTINUED, TaskState.SKIPPED,
+}
 # An agent is (or is about to be) writing commits onto the task branch — it must
 # not be pulled out from under it by a hand delete.
 _RUNNING_TASK_STATES = {TaskState.IN_PROGRESS, TaskState.PAUSING, TaskState.RESUMING}
@@ -113,7 +116,7 @@ class GitEntityOut(BaseModel):
 
 class BranchNodeOut(BaseModel):
     name: str
-    kind: str        # main | dev | task | session | goal | other
+    kind: str        # main | dev | task | session | goal | pipeline | other
     base: Optional[str] = None
     merged: Optional[bool] = None
     ahead: Optional[int] = None
@@ -198,6 +201,8 @@ def _branch_kind(name: str, working_branch: str, release_branch: str) -> str:
         return "session"
     if name.startswith(GOAL_BRANCH_PREFIX):
         return "goal"
+    if name.startswith(PIPELINE_BRANCH_PREFIX):
+        return "pipeline"
     return "other"
 
 
@@ -255,15 +260,33 @@ async def build_git_state(room_id: UUID, db: AsyncSession) -> GitStateOut:
         )
     )).scalars().all()
 
+    # internal design notes E4: a run's node tasks branch off the run's branch.
+    run_ids = {t.pipeline_run_id for t in tasks if getattr(t, "pipeline_run_id", None)}
+    run_branches: dict[str, str] = {}
+    if run_ids:
+        from app.models.pipeline import PipelineRun
+
+        run_branches = {
+            str(rid): rb for rid, rb in (await db.execute(
+                select(PipelineRun.id, PipelineRun.run_branch).where(
+                    PipelineRun.id.in_(run_ids), PipelineRun.run_branch.isnot(None),
+                )
+            )).all()
+        }
+
     # ── Build bases map ────────────────────────────────────────────────────
     bases: dict[str, str] = {cfg.working_branch: cfg.release_branch}
     for goal in goals:
         if goal.branch_name:
             bases[goal.branch_name] = cfg.working_branch
+    for rb in run_branches.values():
+        bases[rb] = cfg.working_branch
     for task in tasks:
         if task.branch_name:
             goal_branch = None
-            if task.goal_id and str(task.goal_id) in goal_map:
+            if task.pipeline_run_id and str(task.pipeline_run_id) in run_branches:
+                goal_branch = run_branches[str(task.pipeline_run_id)]
+            elif task.goal_id and str(task.goal_id) in goal_map:
                 g = goal_map[str(task.goal_id)]
                 goal_branch = g.branch_name
             bases[task.branch_name] = goal_branch or cfg.working_branch
@@ -276,9 +299,12 @@ async def build_git_state(room_id: UUID, db: AsyncSession) -> GitStateOut:
     # A session branch outlives its session (closed dialogue, orphaned work):
     # it is always cut from working_branch, so measure it against that too —
     # otherwise it has no ahead/merged and no way back into dev.
+    # A pipeline run's branch before any node task has its own branch is cut
+    # from working_branch too.
     orphan_session_branches = [
         b["name"] for b in wsd_branches
-        if b["name"].startswith(SESSION_BRANCH_PREFIX) and b["name"] not in bases
+        if b["name"].startswith((SESSION_BRANCH_PREFIX, PIPELINE_BRANCH_PREFIX))
+        and b["name"] not in bases
     ]
     if orphan_session_branches:
         for name in orphan_session_branches:

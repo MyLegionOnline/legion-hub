@@ -711,7 +711,7 @@ async def resolve_divergence(
             }
         task.merge_commit = merge.get("sha")
         task.divergence_state = "resolved"
-        if task.state in (TaskState.WAITING_REVIEW, TaskState.BLOCKED):
+        if task.state in (TaskState.WAITING_REVIEW, TaskState.BLOCKED, TaskState.FAILED):
             task.state = TaskState.COMPLETED
         db.add(task)
         await db.flush()

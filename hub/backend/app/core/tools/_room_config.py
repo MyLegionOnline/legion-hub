@@ -23,7 +23,8 @@ from app.core.tools.registry import REGISTRY, Tool, ToolContext
 class RoomConfigTool(Tool):
     name = "room_config"
     description = (
-        "List this Room's external repository (URL and branch), its variables (name AND "
+        "List this Room's external repository (URL and branch), how the Room deploys and "
+        "whether you may, its variables (name AND "
         "value — non-secret, already in every exec's env) and secret names (name and "
         "scope only — never the value). Use "
         "this to recover the exact env_name for bash(secrets=[...]) when the "
@@ -47,8 +48,9 @@ class RoomConfigTool(Tool):
     offer_group = "room_config"
     role_descriptions = {
         "cm": (
-            "List this Room's variables (name and value) and secret names (name and "
-            "scope only — never the value). Use this to check what deploy config "
+            "List this Room's variables (name and value), secret names (name and "
+            "scope only — never the value) and how the Room deploys: who may deploy and "
+            "what setup is missing. Use this to check what deploy config "
             "already exists before asking the user, and to reference an exact "
             "env_name when writing a task description for an agent."
         ),
@@ -76,6 +78,40 @@ class RoomConfigTool(Tool):
             "Git surface, not by adding a remote by hand.",
         ]
 
+    @staticmethod
+    async def _deploy_lines(ctx: ToolContext) -> list[str]:
+        """The "Deploy" section (internal design notes E3), whole.
+
+        The same lines the prompt carries, with every missing item and the
+        person's full notes. An executing agent of the Room gets the agent
+        view (may *it* deploy); anyone else — ChatMaster — the planner's.
+        """
+        from app.core.deploy_profile import render_section, room_deploy_summary
+
+        summary = await room_deploy_summary(ctx.db, ctx.room_id)
+        if not summary:
+            return []
+        actor = getattr(ctx, "actor_agent_id", None)
+        for_agent = False
+        if actor is not None:
+            try:
+                from sqlalchemy import select
+
+                from app.models.room import RoomAgentLink
+
+                for_agent = (
+                    await ctx.db.execute(
+                        select(RoomAgentLink.agent_id).where(
+                            RoomAgentLink.room_id == ctx.room_id, RoomAgentLink.agent_id == actor
+                        )
+                    )
+                ).first() is not None
+            except Exception:
+                for_agent = False
+        return ["Deploy:", *(
+            f"  {line}" for line in render_section(summary, for_agent=for_agent, agent_id=actor, full=True)
+        )]
+
     async def execute(self, ctx: ToolContext, tool_input: dict[str, Any]) -> str:
         from app.core.room_config import effective_variables
         from app.core.secrets import room_secrets
@@ -102,9 +138,10 @@ class RoomConfigTool(Tool):
         # there is no repository at all. That conclusion is what sent a live
         # deploy hunting for a file transport.
         repo_lines = await self._repo_lines(ctx)
+        deploy_lines = await self._deploy_lines(ctx)
 
         if not variables and not secrets and not repo_lines:
-            return "This Room has no variables or secrets configured."
+            return "\n".join(["This Room has no variables or secrets configured.", *deploy_lines])
 
         lines: list[str] = list(repo_lines)
         if variables:
@@ -123,6 +160,7 @@ class RoomConfigTool(Tool):
                 "env_name verbatim in a task description if you are delegating this to "
                 "an agent rather than running bash yourself."
             )
+        lines.extend(deploy_lines)
         return "\n".join(lines)
 
 

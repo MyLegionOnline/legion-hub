@@ -46,6 +46,7 @@ from app.core.context_assembler import (
     persist_provider_cache_usage,
 )
 from app.core.context_policy import resolve_context_policy, uses_cumulative_limit
+from app.core.deploy_profile import check_plan_steps, normalize_step_kind, render_plan_notices
 from app.core.dialogue_scope import (
     quick_tasks_block_plan_message,
     quick_tasks_for_session,
@@ -94,6 +95,7 @@ from app.core.provider_cache import (
 )
 from app.core.router import OpenSessionContext, RouteDecision
 from app.core.tool_offer import LOAD_TOOLS
+from app.core.skills import LOAD_SKILL
 from app.core.session_close import (
     ANTHROPIC_CLOSE_TOOL,
     OPENAI_CLOSE_TOOL,
@@ -189,13 +191,14 @@ def _parse_xml_plan_steps(inner: str) -> list[dict[str, Any]]:
             m = _re.search(rf"<{tag}>(.*?)</{tag}>", body, _re.DOTALL | _re.IGNORECASE)
             return m.group(1).strip() if m else ""
 
-        steps.append(
-            {
-                "title": _tag("title"),
-                "description": _tag("description"),
-                "assignee": _tag("assignee") or _tag("agent"),
-            }
-        )
+        step = {
+            "title": _tag("title"),
+            "description": _tag("description"),
+            "assignee": _tag("assignee") or _tag("agent"),
+        }
+        if _tag("kind"):
+            step["kind"] = _tag("kind")
+        steps.append(step)
     return steps
 
 
@@ -205,8 +208,9 @@ def _plan_steps_from_proposal(plan_data: dict[str, Any]) -> list[dict[str, Any]]
     Accepts the tool-call shape and the looser shapes weaker models emit — a
     step as a bare string, or the assignee under ``agent`` /
     ``assigned_agent_id`` instead of ``assignee``. Returns
-    ``[{"title", "description", "assignee"}]``; entries without a usable title
-    are dropped. The ``assignee`` string (an ``@nickname`` or a UUID) is
+    ``[{"title", "description", "assignee"}]`` plus ``"kind": "deploy"`` on a
+    step marked as a deploy (internal design notes E4);
+    entries without a usable title are dropped. The ``assignee`` string (an ``@nickname`` or a UUID) is
     resolved to an agent id later, in ``_trigger_plan_pipeline``.
     """
     raw = plan_data.get("plan_steps")
@@ -214,11 +218,13 @@ def _plan_steps_from_proposal(plan_data: dict[str, Any]) -> list[dict[str, Any]]
         return []
     out: list[dict[str, Any]] = []
     for item in raw:
+        kind = ""
         if isinstance(item, str):
             title, desc, assignee = item.strip(), "", ""
         elif isinstance(item, dict):
             title = str(item.get("title") or item.get("name") or "").strip()
             desc = str(item.get("description") or item.get("desc") or "").strip()
+            kind = normalize_step_kind(item.get("kind"))
             assignee = str(
                 item.get("assignee")
                 or item.get("agent")
@@ -230,7 +236,11 @@ def _plan_steps_from_proposal(plan_data: dict[str, Any]) -> list[dict[str, Any]]
             continue
         if not title:
             continue
-        out.append({"title": title, "description": desc, "assignee": assignee})
+        step = {"title": title, "description": desc, "assignee": assignee}
+        # Only a marked step carries the key, so unmarked plans keep their shape.
+        if kind:
+            step["kind"] = kind
+        out.append(step)
     return out
 
 
@@ -702,6 +712,19 @@ def _flag_snapshot_dirty(session: Session) -> None:
         pass
 
 
+async def _agent_nickname(db: AsyncSession, agent_id: UUID | None) -> str | None:
+    """The sender name for a live chat frame — history (rooms.py) names the
+    agent the same way; without it the bubble showed the id's first 8 chars."""
+    if agent_id is None:
+        return None
+    try:
+        agent = await db.get(Agent, agent_id)
+    except Exception:  # noqa: BLE001 — a name is cosmetic, never fail the turn
+        return None
+    name = getattr(agent, "nickname", None)
+    return name if isinstance(name, str) else None
+
+
 async def _journal_turn(session: Session, role: str, content: str) -> None:
     """Best-effort append of one real dialogue turn to the L0 journal.
 
@@ -829,6 +852,15 @@ _PROPOSE_PLAN_SCHEMA: dict[str, Any] = {
                             "@nickname from the Agents List (a bare agent UUID "
                             "also works). Leave empty only for a human-decision / "
                             "approval step."
+                        ),
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["deploy"],
+                        "description": (
+                            "Set to \"deploy\" on a step that deploys or changes a live "
+                            "server; follow the plan rule in the Room's Deploy section. "
+                            "Omit for every other step."
                         ),
                     },
                 },
@@ -1645,6 +1677,25 @@ async def _call_llm_with_tools_impl(
 # ---------------------------------------------------------------------------
 
 
+async def _plan_deploy_notices(
+    room_id: UUID, plan_steps: list[dict[str, Any]], db: AsyncSession
+) -> list[dict[str, Any]]:
+    """Deploy steps of a proposed plan the Room cannot run (deploy_profile_plan E4).
+
+    Soft: the plan is proposed either way. Best-effort: a broken profile read
+    leaves the card without notices rather than failing the proposal.
+    """
+    if not any(s.get("kind") for s in plan_steps):
+        return []
+    try:
+        from app.core.deploy_profile import room_deploy_summary
+
+        return check_plan_steps(plan_steps, await room_deploy_summary(db, room_id))
+    except Exception:
+        logger.debug("user_sessions: deploy check of a proposed plan failed", exc_info=True)
+        return []
+
+
 async def _resolve_room_agent(
     token: str, room_id: UUID, db: AsyncSession
 ) -> UUID | None:
@@ -2273,6 +2324,7 @@ async def _run_close_flow(
                 "id": str(summary_msg.id),
                 "room_id": str(session.room_id),
                 "sender_id": str(agent_id) if agent_id else None,
+                "nickname": await _agent_nickname(db, agent_id),
                 "sender_type": "agent",
                 "content": actions.summary,
                 "timestamp": summary_msg.timestamp.isoformat(),
@@ -2445,6 +2497,7 @@ async def _handle_token_limit_close(
                 "id": str(msg.id),
                 "room_id": str(session.room_id),
                 "sender_id": str(agent_id) if agent_id else None,
+                "nickname": await _agent_nickname(db, agent_id),
                 "sender_type": "agent",
                 "content": notice,
                 "timestamp": msg.timestamp.isoformat(),
@@ -2984,6 +3037,7 @@ _WS_MAX_WAIT_REFUNDS = int(os.getenv("USER_SESSION_MAX_WAIT_REFUNDS", "200"))
 # keeps a truncated copy so later turns remember what was read without
 # re-paying for entire files.
 _WS_NOTE_MAX_CHARS = 4_000
+_SKILL_NOTE_MAX_CHARS = 120_000  # = tools._load_skill._MAX_SKILL_CHARS
 _MCP_VISION_TOOL_NAMES = frozenset({"describe_image", "extract_design_spec", "critique_design"})
 _VISION_OBS_HEAD_CHARS = 400
 
@@ -3146,12 +3200,16 @@ def _modernize_tool_notes(history: list[dict[str, Any]]) -> list[dict[str, Any]]
     return out if out is not None else history
 
 
-def _note_truncate(text: str) -> str:
-    if len(text) <= _WS_NOTE_MAX_CHARS:
+def _note_truncate(text: str, tool_name: str = "") -> str:
+    # A loaded skill is instructions for the rest of the dialogue, and
+    # load_skill answers a repeat call with "already loaded": keep its text
+    # whole in the note (internal design notes E1).
+    limit = _SKILL_NOTE_MAX_CHARS if tool_name == LOAD_SKILL else _WS_NOTE_MAX_CHARS
+    if len(text) <= limit:
         return text
     return (
-        text[:_WS_NOTE_MAX_CHARS]
-        + f"\n[...first {_WS_NOTE_MAX_CHARS} characters saved; re-read the needed section if necessary]"
+        text[:limit]
+        + f"\n[...first {limit} characters saved; re-read the needed section if necessary]"
     )
 
 
@@ -3256,11 +3314,34 @@ async def _call_with_ws_loop(*args, **kwargs) -> _LLMTurnResult:
     session_id = args[5] if len(args) > 5 else kwargs["session_id"]
     agent_id = args[6] if len(args) > 6 else kwargs.get("agent_id")
     db = args[7] if len(args) > 7 else kwargs["db"]
+    room_id = args[4] if len(args) > 4 else kwargs.get("room_id")
     secret_value = await _resolve_session_secret(llm_config, db, agent_id, session_id)
     try:
         return await _call_with_ws_loop_impl(*args, secret_value=secret_value, **kwargs)
     finally:
         secret_value = None
+        await _emit_turn_finished(room_id, session_id, agent_id)
+
+
+async def _emit_turn_finished(room_id: UUID | None, session_id: UUID, agent_id: UUID | None) -> None:
+    """End the turn's live status in the chat.
+
+    The loop only sends ``llm_heartbeat`` while a model request is in flight,
+    and nothing when the turn ends, so the last heartbeat kept "waiting for the
+    model" and the Stop bar up for its whole 60 s lifetime after the reply was
+    already in the chat (dev, 2026-12-06). A transient "done" replaces it.
+    """
+    if room_id is None:
+        return
+    try:
+        await emit_status(
+            room_id,
+            AgentStatus.LLM_RESPONSE_RECEIVED,
+            session_id=session_id,
+            agent_id=agent_id,
+        )
+    except Exception:  # noqa: BLE001 — a status frame never fails a turn
+        logger.debug("user_sessions: turn-finished status failed for session %s", session_id, exc_info=True)
 
 
 async def _call_with_ws_loop_impl(
@@ -4052,7 +4133,7 @@ async def _call_with_ws_loop_impl(
                     args_str = json.dumps(tool_input_data, ensure_ascii=False, default=str)[:300]
                     note_calls.append(f"{tool_name}({args_str})")
                     note_results.append(
-                        f"### {tool_name} {args_str}\n{_note_truncate(result_text)}"
+                        f"### {tool_name} {args_str}\n{_note_truncate(result_text, tool_name)}"
                     )
                 elif tool_name in mcp_bindings and mcp_user_id is not None:
                     await _emit_tool_call(tool_name, tool_input_data)
@@ -4409,7 +4490,7 @@ async def _call_with_ws_loop_impl(
                 args_str = json.dumps(tool_args, ensure_ascii=False, default=str)[:300]
                 note_calls_oai.append(f"{tc.function.name}({args_str})")
                 note_results_oai.append(
-                    f"### {tc.function.name} {args_str}\n{_note_truncate(result_text)}"
+                    f"### {tc.function.name} {args_str}\n{_note_truncate(result_text, tc.function.name)}"
                 )
             elif tc.function.name in mcp_bindings and mcp_user_id is not None:
                 await _emit_tool_call(tc.function.name, tool_args)
@@ -4772,7 +4853,22 @@ async def _process_user_turn(
     # 1. Append user turn
     history = _get_history(session)
     if inject_user_message:
-        history.append({"role": "user", "content": user_message_text})
+        # Card buttons (pipeline / trigger Save, Apply, Dismiss) and the
+        # Triggers tab act between turns; without this ChatMaster still spoke
+        # of an applied card as waiting and of a switched-off schedule as on. The note reaches the model, the journal keeps the person's words.
+        model_text = user_message_text
+        if session.kind in ("user_cm_p1", "user_cm_p2"):
+            try:
+                from app.core.pipelines.card_outcomes import turn_note
+
+                # Also records the triggers' state; _save_history below keeps it.
+                outcomes = await turn_note(session, db)
+                if outcomes:
+                    model_text = f"{outcomes}\n\n{user_message_text}"
+            except Exception:
+                logger.warning("process_user_turn: card outcomes for session %s failed",
+                               session.id, exc_info=True)
+        history.append({"role": "user", "content": model_text})
         # Persist user message immediately — if the LLM call below raises (e.g. 402),
         # the next process_user_turn will still have the correct history.
         _save_history(session, history)
@@ -4913,7 +5009,8 @@ async def _process_user_turn(
             session, workspace_role, _ws_registry
         )
         # A direct agent dialogue defers rare tools like a task session does;
-        # ChatMaster keeps its own CM set (internal design notes S3).
+        # ChatMaster keeps its own CM set (internal design notes S3)
+        # except the pipeline tools (internal design notes E7).
         dialogue_offer = None
         if workspace_role == "agent":
             from app.core.tool_offer import plan_agent_offer, task_hints
@@ -4931,6 +5028,10 @@ async def _process_user_turn(
                 ),
                 mcp_schemas=mcp_ant_tools,
             )
+        else:
+            from app.core.tool_offer import cm_dialogue_offer
+
+            dialogue_offer = cm_dialogue_offer(_ws_registry, workspace_allowed)
         result = await _call_with_ws_loop(
             llm_config, system_prompt, history, mk,
             session.room_id, session.id, agent_id, db,
@@ -5386,13 +5487,18 @@ async def _process_user_turn(
     # 6a-propose: CM wants button confirmation — store plan, emit event, stay open
     if result.tool_input is not None and result.tool_name == "propose_plan":
         plan_data = _repair_tool_plan(result.tool_input)
+        plan_steps = _plan_steps_from_proposal(plan_data)
+        deploy_notices = await _plan_deploy_notices(session.room_id, plan_steps, db)
         # Add synthetic assistant message so history ends on assistant turn;
         # the next user message (after Edit) won't create two consecutive user roles.
+        # The deploy notices ride along, so an Edit turn knows why the person balked.
+        notice_text = render_plan_notices(deploy_notices)
         history.append({
             "role": "assistant",
             "content": (
                 f"[Proposing a plan: '{plan_data.get('goal_title', '…')}'. "
                 "Awaiting confirmation.]"
+                + (f" [{notice_text}]" if notice_text else "")
             ),
         })
         snap = dict(session.context_snapshot or {})
@@ -5415,7 +5521,8 @@ async def _process_user_turn(
                 "goal_title": plan_data.get("goal_title", ""),
                 "goal_description": plan_data.get("goal_description", ""),
                 "plan_summary": plan_data.get("plan_summary", ""),
-                "plan_steps": _plan_steps_from_proposal(plan_data),
+                "plan_steps": plan_steps,
+                **({"deploy_notices": deploy_notices} if deploy_notices else {}),
                 **_requirements_from_proposal(plan_data),
             },
         )
@@ -5491,7 +5598,13 @@ async def _process_user_turn(
                 "treating as tool call (goal_title=%r)",
                 session.id, plan_data.get("goal_title"),
             )
-            history.append({"role": "assistant", "content": reply_text})
+            plan_steps = _plan_steps_from_proposal(plan_data)
+            deploy_notices = await _plan_deploy_notices(session.room_id, plan_steps, db)
+            notice_text = render_plan_notices(deploy_notices)
+            history.append({
+                "role": "assistant",
+                "content": reply_text + (f"\n\n[{notice_text}]" if notice_text else ""),
+            })
             await _journal_turn(session, "assistant", reply_text)
             snap = dict(session.context_snapshot or {})
             snap["pending_plan"] = plan_data
@@ -5513,7 +5626,8 @@ async def _process_user_turn(
                     "goal_title": plan_data.get("goal_title", ""),
                     "goal_description": plan_data.get("goal_description", ""),
                     "plan_summary": plan_data.get("plan_summary", ""),
-                    "plan_steps": _plan_steps_from_proposal(plan_data),
+                    "plan_steps": plan_steps,
+                    **({"deploy_notices": deploy_notices} if deploy_notices else {}),
                 },
             )
             await db.commit()
@@ -5546,6 +5660,7 @@ async def _process_user_turn(
             "id": str(msg.id),
             "room_id": str(session.room_id),
             "sender_id": str(agent_id) if agent_id else None,
+            "nickname": await _agent_nickname(db, agent_id),
             "sender_type": "agent",
             "content": reply_text,
             "timestamp": msg.timestamp.isoformat(),

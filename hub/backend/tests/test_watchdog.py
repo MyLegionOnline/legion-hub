@@ -4,10 +4,10 @@ Covers:
 - run_watchdog_cycle: stalled-but-alive session → ephemeral session_stalled status,
   session stays open
 - run_watchdog_cycle: session past the kill threshold → both sides closed with
-  reason='timeout', task → BLOCKED, persistent TASK_STALLED emitted
+  reason='timeout', task → FAILED, persistent TASK_STALLED emitted
 - run_watchdog_cycle: nothing stalled → no statuses, no events
 - cleanup_orphaned_sessions: open proxy sessions closed with reason='orphaned_restart',
-  IN_PROGRESS task → BLOCKED + TASK_STALLED
+  IN_PROGRESS task → FAILED + TASK_STALLED
 - block_stalled_legacy_tasks (internal design notes, part 3, stage 3):
   IN_PROGRESS tasks left behind by the legacy approve_and_start pipeline
   (no CmAgentProxySession, no run_id) get recovered the same way
@@ -166,7 +166,7 @@ async def test_stalled_session_emits_ephemeral_status_and_stays_open():
 
 @pytest.mark.asyncio
 async def test_dead_session_killed_task_blocked_and_stalled_event_emitted(_no_memory_flush):
-    """Past kill threshold: pair closed with reason='timeout', task → BLOCKED."""
+    """Past kill threshold: pair closed with reason='timeout', task → FAILED."""
     mock_flush, mock_refresh = _no_memory_flush
     peer = _make_proxy_session(last_activity_minutes_ago=20)
     peer.side = "chat_master"
@@ -192,7 +192,7 @@ async def test_dead_session_killed_task_blocked_and_stalled_event_emitted(_no_me
     assert session.close_reason == "timeout"
     assert peer.closed_at == NOW
     assert peer.close_reason == "timeout"
-    assert task.state == TaskState.BLOCKED
+    assert task.state == TaskState.FAILED
 
     event_types = [c.kwargs["event_type"] for c in mock_event.await_args_list]
     assert event_types.count("SESSION_CLOSED") == 2
@@ -307,7 +307,7 @@ async def test_null_activity_session_falls_back_to_started_at_kill():
 
     assert session.closed_at == NOW
     assert session.close_reason == "timeout"
-    assert task.state == TaskState.BLOCKED
+    assert task.state == TaskState.FAILED
     event_types = [c.kwargs["event_type"] for c in mock_event.await_args_list]
     assert "TASK_STALLED" in event_types
     mock_status.assert_not_awaited()
@@ -449,7 +449,7 @@ async def test_cm_side_dead_since_agent_message_kills_pair(_no_memory_flush):
 
     assert cm.closed_at == NOW and cm.close_reason == "timeout"
     assert peer.closed_at == NOW and peer.close_reason == "timeout"
-    assert task.state == TaskState.BLOCKED
+    assert task.state == TaskState.FAILED
     mock_status.assert_not_awaited()
     event_types = [c.kwargs["event_type"] for c in mock_event.await_args_list]
     assert "TASK_STALLED" in event_types
@@ -463,7 +463,7 @@ async def test_cm_side_dead_since_agent_message_kills_pair(_no_memory_flush):
 
 @pytest.mark.asyncio
 async def test_legacy_task_past_kill_threshold_is_blocked():
-    """IN_PROGRESS, run_id=None, stale updated_at → BLOCKED + TASK_STALLED."""
+    """IN_PROGRESS, run_id=None, stale updated_at → FAILED + TASK_STALLED."""
     task = _make_task(TaskState.IN_PROGRESS, run_id=None)
 
     db = _make_db([
@@ -475,7 +475,7 @@ async def test_legacy_task_past_kill_threshold_is_blocked():
         blocked = await block_stalled_legacy_tasks(db, now=NOW)
 
     assert blocked == 1
-    assert task.state == TaskState.BLOCKED
+    assert task.state == TaskState.FAILED
     assert task.runtime_state == "stop_requested"
     stalled_call = next(
         c for c in mock_event.await_args_list if c.kwargs["event_type"] == "TASK_STALLED"
@@ -514,7 +514,7 @@ async def test_run_watchdog_cycle_recovers_legacy_task_with_no_stalled_sessions(
     ):
         await run_watchdog_cycle(db, now=NOW)
 
-    assert task.state == TaskState.BLOCKED
+    assert task.state == TaskState.FAILED
     event_types = [c.kwargs["event_type"] for c in mock_event.await_args_list]
     assert "TASK_STALLED" in event_types
     mock_status.assert_not_awaited()
@@ -548,7 +548,7 @@ async def test_orphan_cleanup_closes_sessions_and_blocks_tasks(_no_memory_flush)
     for s in (s1, s2):
         assert s.closed_at == NOW
         assert s.close_reason == "orphaned_restart"
-    assert task.state == TaskState.BLOCKED
+    assert task.state == TaskState.FAILED
 
     event_types = [c.kwargs["event_type"] for c in mock_event.await_args_list]
     assert event_types.count("SESSION_CLOSED") == 2

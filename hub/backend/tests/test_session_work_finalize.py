@@ -115,7 +115,7 @@ async def test_red_checks_block_the_task(monkeypatch):
     result = await room_git_flow.finalize_task_gate1(_room(), task, _FakeDB())
 
     assert result["ci_passed"] is False
-    assert task.state == TaskState.BLOCKED
+    assert task.state == TaskState.FAILED
     merge.assert_not_awaited()
     assert "TASK_STATE_CHANGED" in _event_types(events)
     assert "TASK_AUTO_MERGED" not in _event_types(events)

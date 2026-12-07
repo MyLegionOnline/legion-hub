@@ -165,7 +165,7 @@ async def test_red_checks_block_the_task_through_the_shared_gate(monkeypatch):
     assert "MESSAGE" in types
 
     task = next(o for o in db.added if isinstance(o, Task))
-    assert task.state == TaskState.BLOCKED
+    assert task.state == TaskState.FAILED
     assert task.merge_commit is None
 
 

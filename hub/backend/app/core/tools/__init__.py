@@ -60,6 +60,12 @@ from app.core.tools import _workspace_service  # noqa: F401
 # variables/secret-names prompt block.
 from app.core.tools import _room_config  # noqa: F401
 
+# internal design notes E1: skills on demand (registers only
+# with SKILLS_ON_DEMAND on).
+from app.core.tools import _load_skill  # noqa: F401
+# E7: ChatMaster builds and runs pipelines (the "pipeline" offer group).
+from app.core.tools import _pipelines  # noqa: F401
+
 # internal design notes Stage 15: publish a branch and name the commit to deploy.
 from app.core.tools import _publish_for_deploy  # noqa: F401
 from app.core.tools import _release_tag  # noqa: F401

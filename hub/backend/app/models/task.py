@@ -1,8 +1,8 @@
 from datetime import datetime
 from enum import Enum
-from typing import Optional, List, TYPE_CHECKING
+from typing import Any, Optional, List, TYPE_CHECKING
 from uuid import UUID, uuid4
-from sqlalchemy import Column, DateTime, Integer, String, Uuid, event, text
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Uuid, event, text
 from sqlmodel import SQLModel, Field, Relationship, JSON
 
 if TYPE_CHECKING:
@@ -24,6 +24,14 @@ class TaskState(str, Enum):
     COMPLETED = "completed"
     CANCELLED = "cancelled"
     CONTINUED = "continued"
+    # A system or run failure (session limit, dispatch refused, stall, failed
+    # checks, retries exhausted). BLOCKED is kept for "waiting on someone": the
+    # agent asked for help or the task waits for the user's reply.
+    FAILED = "failed"
+    # Never started because a predecessor failed, was cancelled or rejected.
+    # Reverts to its previous state when that predecessor is retried
+    # (core/task_deps.reconcile_dependency_skips).
+    SKIPPED = "skipped"
 
 
 # Valid state transitions: {from_state: [allowed_to_states]}
@@ -39,14 +47,20 @@ TASK_TRANSITIONS: dict[TaskState, list[TaskState]] = {
     # reports waiting_review/blocked/cancelled/continued without a visible
     # in_progress phase — forcing that hop only produced spurious
     # "invalid state transition 'assigned' → 'waiting_review'" errors.
-    TaskState.ASSIGNED:         [TaskState.IN_PROGRESS, TaskState.WAITING_REVIEW, TaskState.BLOCKED, TaskState.CANCELLED, TaskState.CONTINUED],
-    TaskState.IN_PROGRESS:      [TaskState.WAITING_REVIEW, TaskState.BLOCKED, TaskState.CANCELLED, TaskState.ASSIGNED, TaskState.CONTINUED, TaskState.PAUSING],
-    TaskState.PAUSING:          [TaskState.PAUSED, TaskState.IN_PROGRESS, TaskState.BLOCKED],
+    TaskState.ASSIGNED:         [TaskState.IN_PROGRESS, TaskState.WAITING_REVIEW, TaskState.BLOCKED, TaskState.FAILED, TaskState.CANCELLED, TaskState.CONTINUED],
+    TaskState.IN_PROGRESS:      [TaskState.WAITING_REVIEW, TaskState.BLOCKED, TaskState.FAILED, TaskState.CANCELLED, TaskState.ASSIGNED, TaskState.CONTINUED, TaskState.PAUSING],
+    TaskState.PAUSING:          [TaskState.PAUSED, TaskState.IN_PROGRESS, TaskState.BLOCKED, TaskState.FAILED],
     TaskState.PAUSED:           [TaskState.RESUMING, TaskState.IN_PROGRESS, TaskState.CANCELLED, TaskState.ASSIGNED],
-    TaskState.RESUMING:         [TaskState.IN_PROGRESS, TaskState.PAUSED, TaskState.BLOCKED],
+    TaskState.RESUMING:         [TaskState.IN_PROGRESS, TaskState.PAUSED, TaskState.BLOCKED, TaskState.FAILED],
     TaskState.WAITING_REVIEW:   [TaskState.IN_PROGRESS, TaskState.COMPLETED],
     TaskState.BLOCKED:          [TaskState.IN_PROGRESS, TaskState.CANCELLED, TaskState.ASSIGNED, TaskState.CONTINUED],
+    # FAILED leaves the same ways BLOCKED does: Retry (ASSIGNED), a resumed run,
+    # a handoff, or Cancel.
+    TaskState.FAILED:           [TaskState.IN_PROGRESS, TaskState.CANCELLED, TaskState.ASSIGNED, TaskState.CONTINUED],
     TaskState.REJECTED:         [TaskState.ASSIGNED],
+    # SKIPPED goes back to where it waited (reconcile_dependency_skips) or is
+    # cancelled by hand.
+    TaskState.SKIPPED:          [TaskState.DRAFT, TaskState.WAITING_APPROVAL, TaskState.APPROVED, TaskState.ASSIGNED, TaskState.CANCELLED],
     TaskState.COMPLETED:        [],
     TaskState.CANCELLED:        [],
     # CONTINUED is not quite terminal: the work moved on to a successor task,
@@ -63,11 +77,35 @@ TASK_TERMINAL_STATES: frozenset[TaskState] = frozenset({
     TaskState.COMPLETED,
 })
 
-# Failed states — a task in one of these triggers TASK_DEPENDENCY_FAILED
+# Failed states — a task in one of these triggers TASK_DEPENDENCY_FAILED.
+# FAILED skips its dependents only once no automatic retry is pending
+# (core/task_deps.reconcile_dependency_skips).
 TASK_FAILED_STATES: frozenset[TaskState] = frozenset({
     TaskState.REJECTED,
     TaskState.CANCELLED,
+    TaskState.FAILED,
+    TaskState.SKIPPED,
 })
+
+# Stopped and needing a person or a retry: the agent asked for help (BLOCKED)
+# or the run failed (FAILED). Checks that used to read "state == BLOCKED" as
+# "not executing, retryable" use this set.
+TASK_ATTENTION_STATES: frozenset[TaskState] = frozenset({
+    TaskState.BLOCKED,
+    TaskState.FAILED,
+})
+
+# States a task waits in before it ever runs; only these are skipped when a
+# predecessor fails.
+TASK_PRE_START_STATES: frozenset[TaskState] = frozenset({
+    TaskState.DRAFT,
+    TaskState.WAITING_APPROVAL,
+    TaskState.APPROVED,
+    TaskState.ASSIGNED,
+})
+
+# Task.stop_reason of a task skipped because a predecessor failed.
+STOP_REASON_DEPENDENCY_FAILED = "dependency_failed"
 
 
 def is_checkpoint_approval(task: "Task", state: TaskState) -> bool:
@@ -103,6 +141,10 @@ TASK_ORIGIN_CM_QUICK = "cm_quick"
 # and its result comes back to the chat as the agent's reply — there is no
 # ChatMaster to review it (core/connector_direct.py).
 TASK_ORIGIN_DIRECT_CONNECTOR = "direct_connector"
+
+# Value of Task.origin for a node of a pipeline run
+# (internal design notes E3); Task.pipeline_run_id names the run.
+TASK_ORIGIN_PIPELINE = "pipeline"
 
 
 class DispatchStatus(str, Enum):
@@ -283,6 +325,45 @@ class Task(SQLModel, table=True):
     stop_reason: Optional[str] = Field(
         default=None,
         sa_column=Column(String(64), nullable=True),
+    )
+    # The state a SKIPPED task waited in, so it can go back there when the
+    # failed predecessor is retried.
+    skipped_from: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(32), nullable=True),
+    )
+    # internal design notes E2: the task's structured result.
+    # ``output_schema`` (a JSON Schema) is copied from a pipeline node when the
+    # task is created; NULL for every ordinary task. ``output`` is what the
+    # agent's close_session carried once it passed that schema (≤ 64 KB).
+    output_schema: Optional[dict] = Field(
+        default=None,
+        sa_column=Column(JSON(none_as_null=True), nullable=True),
+    )
+    output: Optional[Any] = Field(
+        default=None,
+        sa_column=Column(JSON(none_as_null=True), nullable=True),
+    )
+    # internal design notes E3: the pipeline run this task is a
+    # node of, the node's key in the spec, and the copy of a for_each group
+    # (0-based; NULL outside groups). ``pipeline_rendered_at`` — when the
+    # node's prompt got its Inputs block (upstream outputs are known only once
+    # the predecessors finished); a pipeline task is not dispatched before.
+    pipeline_run_id: Optional[UUID] = Field(
+        default=None,
+        sa_column=Column(Uuid, ForeignKey("pipeline_run.id"), nullable=True, index=True),
+    )
+    pipeline_node_key: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(40), nullable=True),
+    )
+    pipeline_item_index: Optional[int] = Field(
+        default=None,
+        sa_column=Column(Integer, nullable=True),
+    )
+    pipeline_rendered_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
     )
     # Generation checkpoint plan, stage 1: a checkpoint task blocks the
     # conveyor at a human-decision point (confirm / select_variant).  The

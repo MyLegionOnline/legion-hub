@@ -90,6 +90,20 @@ class TaskOut(BaseModel):
         from_attributes = True
 
 
+class TaskDetailOut(TaskOut):
+    """GET of one task: TaskOut plus what is too big for the board's lists.
+
+    internal design notes E5 (R23): a run report keeps only a
+    2 KB preview of each node's output; the full output is read here.
+    """
+
+    output: Optional[Any] = None
+    output_schema: Optional[Dict[str, Any]] = None
+    pipeline_run_id: Optional[UUID] = None
+    pipeline_node_key: Optional[str] = None
+    pipeline_item_index: Optional[int] = None
+
+
 class TaskStateChange(BaseModel):
     state: TaskState
     assigned_agent_id: Optional[UUID] = None  # used when transitioning to ASSIGNED

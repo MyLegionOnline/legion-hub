@@ -217,10 +217,13 @@ async def test_room_config_agent_side_uses_agent_flavor():
     block = AsyncMock(return_value={"variables": {"A": "1"}, "secrets": []})
     mocks = {**_BASE_MOCKS, "_room_config_block": block}
     with patch.multiple("app.core.memory_layer", **mocks):
-        s = _session(kind="cm_agent_proxy", goal_id=uuid.uuid4(), task_id=uuid.uuid4(), agent_id=uuid.uuid4(), side="agent")
+        agent_id = uuid.uuid4()
+        s = _session(kind="cm_agent_proxy", goal_id=uuid.uuid4(), task_id=uuid.uuid4(), agent_id=agent_id, side="agent")
         await build_memory_layer(s, AsyncMock())
     block.assert_called_once()
-    assert block.call_args.kwargs == {}  # default for_agent=True, not passed explicitly
+    # default for_agent=True, not passed explicitly; the agent is named so the
+    # Deploy section can say whether *it* may deploy (deploy_profile_plan E3)
+    assert block.call_args.kwargs == {"agent_id": agent_id}
 
 
 @pytest.mark.asyncio

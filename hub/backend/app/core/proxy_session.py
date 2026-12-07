@@ -121,6 +121,12 @@ from app.core.secrets.runtime import legacy_secret_value, resolve_agent_secret
 from app.models.secret import SecretPurpose
 from app.core.repeat_guard import RepeatGuard
 from app.core.tool_offer import LOAD_TOOLS, ToolOffer
+from app.core.task_output import (
+    STOP_REASON_OUTPUT_INVALID,
+    OutputGate,
+    gate_for_task,
+    output_preview,
+)
 from app.core.session_close import (
     ANTHROPIC_CLOSE_TOOL,
     OPENAI_CLOSE_TOOL,
@@ -191,7 +197,9 @@ _MCP_FAILURE_CIRCUIT_LIMIT = int(os.getenv("MCP_FAILURE_CIRCUIT_LIMIT", "2"))
 # Calls that never spend the tool-call budget: closing the session, and
 # ``bash_wait`` (blocks on a background process; its time is credited back to
 # the deadline through app.core.run_clock, so waiting is not work).
-_FREE_TOOLS = frozenset({"close_session", "bash_wait", LOAD_TOOLS})
+# ``load_skill`` only reads instructions the prompt points at
+# (internal design notes E1), like ``load_tools``.
+_FREE_TOOLS = frozenset({"close_session", "bash_wait", LOAD_TOOLS, "load_skill"})
 
 # While an LLM call is in flight, an ephemeral llm_heartbeat status is broadcast
 # every N seconds so the frontend can show "thinking for Ns…".
@@ -1703,12 +1711,21 @@ _CLOSE_KIND_BY_ROLE = {
 }
 
 
-def close_tools_for_role(context_role: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Anthropic and OpenAI close_session schemas for one proxy loop role."""
+def close_tools_for_role(
+    context_role: str, *, with_output: bool = False
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Anthropic and OpenAI close_session schemas for one proxy loop role.
+
+    ``with_output`` — the task has an output_schema, so its agent's close tool
+    carries the required ``output`` field (internal design notes E2).
+    """
     kind = _CLOSE_KIND_BY_ROLE.get(context_role)
     if kind is None:
         return ANTHROPIC_CLOSE_TOOL, OPENAI_CLOSE_TOOL
-    return close_tool_for_kind(kind, "anthropic"), close_tool_for_kind(kind, "openai")
+    return (
+        close_tool_for_kind(kind, "anthropic", with_output=with_output),
+        close_tool_for_kind(kind, "openai", with_output=with_output),
+    )
 
 
 async def _call_llm_with_tools(
@@ -1741,6 +1758,7 @@ async def _call_llm_with_tools(
     mcp_failure_counts: dict[str, int] | None = None,
     loop_signals: dict[str, Any] | None = None,
     tool_offer: ToolOffer | None = None,
+    output_gate: OutputGate | None = None,
 ) -> tuple[str | None, dict[str, Any] | None, int, int, str, int, int]:
     """Call LLM with workspace tools + close_session, looping on tool calls.
 
@@ -1767,7 +1785,9 @@ async def _call_llm_with_tools(
     token totals and the parent tool-call counter before the next iteration.
     """
     from app.core.tools import REGISTRY as _REGISTRY, ToolContext as _ToolContext
-    _ant_close, _oai_close = close_tools_for_role(context_role)
+    _ant_close, _oai_close = close_tools_for_role(
+        context_role, with_output=output_gate is not None
+    )
     from app.core.tools.registry import (
         ToolErrorGuard,
         canonicalize_tool_input,
@@ -2418,6 +2438,19 @@ async def _call_llm_with_tools(
                     tool_calls_used += 1
 
                 if tool_name == "close_session":
+                    # internal design notes E2: a task with an output_schema closes
+                    # only on a valid output; a bad one goes back to the agent.
+                    _output_error = (
+                        output_gate.check(tool_input_data) if output_gate is not None else None
+                    )
+                    if _output_error is not None:
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": tool_id,
+                            "content": _output_error,
+                            "is_error": True,
+                        })
+                        continue
                     close_input = tool_input_data
                     tool_results.append({
                         "type": "tool_result",
@@ -3000,6 +3033,16 @@ async def _call_llm_with_tools(
                 tool_calls_used += 1
 
             if tc.function.name == "close_session":
+                _output_error = (
+                    output_gate.check(tool_args) if output_gate is not None else None
+                )
+                if _output_error is not None:
+                    working_oai.append({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": _output_error,
+                    })
+                    continue
                 close_input_oai = tool_args
                 working_oai.append({
                     "role": "tool",
@@ -4059,6 +4102,12 @@ def _render_close_note(actions: SessionCloseActions) -> str:
         parts.append(f"📁 Files: {files}")
     if actions.tasks_update:
         parts.append(f"🔄 Tasks updated: {len(actions.tasks_update)}")
+    if actions.output is not None:
+        parts.append(
+            "Output (passed the task's schema):\n```json\n"
+            + output_preview(actions.output)
+            + "\n```"
+        )
     return "\n\n".join(parts) or "[Work finished without details]"
 
 
@@ -4376,6 +4425,104 @@ async def _flush_task_first(db: AsyncSession, task: Task) -> None:
 # ---------------------------------------------------------------------------
 
 
+async def _finish_pipeline_node(
+    agent_session: Session,
+    cm_session: Session,
+    task: Task,
+    room_id: UUID,
+    db: AsyncSession,
+) -> None:
+    """Complete a pipeline node task without a ChatMaster verdict (E4, R4).
+
+    The agent closed its session and its output (if the node has a schema)
+    passed the check: the ChatMaster side closes without a review turn, the
+    task branch folds into the run's branch and the next nodes are released.
+    A merge conflict holds the task in ``WAITING_REVIEW`` for a person, as a
+    conflicting Gate 1 merge does; the run counts that as waiting on a person.
+    """
+    from app.core.room_git_flow import merge_task_branch
+    from app.core.task_deps import publish_unblocked_tasks, try_unblock_tasks
+
+    if cm_session.is_open:
+        # Closed by hand: the ChatMaster had nothing to review, so there is
+        # nothing for its memory either (no summary call).
+        cm_session.closed_at = datetime.now(timezone.utc)
+        cm_session.close_reason = "task_done"
+        db.add(cm_session)
+        await _emit_closed(
+            cm_session,
+            "task_done",
+            SessionCloseActions(summary="Pipeline node: accepted without review."),
+            db,
+        )
+
+    prev_state = task.state
+    task.state = TaskState.COMPLETED
+    task.updated_at = datetime.utcnow()
+    db.add(task)
+    await _flush_task_first(db, task)
+
+    try:
+        merge = await merge_task_branch(str(room_id), task, db)
+    except Exception as exc:
+        logger.warning("proxy_session: pipeline node %s merge failed: %s", task.id, exc)
+        merge = {"ok": False}
+
+    if merge.get("conflict"):
+        task.state = TaskState.WAITING_REVIEW
+        task.updated_at = datetime.utcnow()
+        db.add(task)
+        await _flush_task_first(db, task)
+        await emit_event(
+            room_id=room_id,
+            event_type="TASK_WAITING_REVIEW",
+            content=(
+                f"Pipeline step '{task.title}' is done, but its branch conflicts with "
+                f"{merge.get('target') or 'the run branch'} — resolve the conflict and merge it."
+            ),
+            db=db,
+            task_id=task.id,
+            metadata={
+                "task_title": task.title,
+                "task_state": "waiting_review",
+                "merge_failed": True,
+                "conflict": True,
+                "origin": task.origin,
+                "pipeline_run_id": str(task.pipeline_run_id),
+            },
+        )
+        return
+
+    if not merge.get("ok"):
+        logger.warning(
+            "proxy_session: pipeline node %s completed without a merge into %s: %s",
+            task.id, merge.get("target"), merge.get("stderr") or merge.get("error"),
+        )
+    await emit_event(
+        room_id=room_id,
+        event_type="TASK_STATE_CHANGED",
+        content=f"Pipeline step '{task.title}' is done.",
+        db=db,
+        task_id=task.id,
+        metadata={
+            "task_title": task.title,
+            "prev_state": getattr(prev_state, "value", prev_state),
+            "task_state": "completed",
+            "origin": task.origin,
+            "pipeline_run_id": str(task.pipeline_run_id),
+            "merge_commit": task.merge_commit,
+            "branch": merge.get("target"),
+        },
+    )
+    ready = await try_unblock_tasks(task.id, db)
+    await publish_unblocked_tasks(
+        ready, room_id, db,
+        source="pipeline_node",
+        unblocked_by=task.id,
+        predecessor_title=task.title,
+    )
+
+
 async def _run_proxy_loop(
     agent_session: Session,
     cm_session: Session,
@@ -4622,6 +4769,9 @@ async def _run_proxy_loop(
     # "stall" when the non-productivity detector fired, "productive_calls" so a
     # turn that changed files clears Task.stall_streak.
     _loop_signals: dict[str, Any] = {}
+    # internal design notes E2: one gate per agent session, so the rejections it
+    # allows are counted across the session's turns. None — no output_schema.
+    _output_gate = gate_for_task(task)
     agent_session.last_activity_at = _start_ts
     cm_session.last_activity_at = _start_ts
     db.add(agent_session)
@@ -4736,6 +4886,7 @@ async def _run_proxy_loop(
                         loop_signals=_loop_signals,
                         usage_stats=_agent_usage,
                         tool_offer=_agent_offer,
+                        output_gate=_output_gate,
                     ),
                     room_id=room_id,
                     agent_id=agent_session.agent_id,
@@ -4850,7 +5001,9 @@ async def _run_proxy_loop(
                     or task.stop_requested_at is not None
                 ):
                     return True
-                task.state = TaskState.BLOCKED
+                # The session hit a limit and stopped: a run failure, retried
+                # automatically where the reason allows it.
+                task.state = TaskState.FAILED
                 task.updated_at = datetime.utcnow()
                 # loop_guard Signal B: a session that ran out of budget/context
                 # without finishing is a non-productive restart. Reset happens on
@@ -5077,6 +5230,34 @@ async def _run_proxy_loop(
         else:
             a_text, a_tool = None, None
 
+        if agent_session.is_open and a_tool is not None and _output_gate is not None:
+            # internal design notes E2: the output decides whether the work is done.
+            _output_error = _output_gate.settle(a_tool)
+            if _output_error is not None:
+                agent_history.append({"role": "assistant", "content": "[session closed]"})
+                _save_history(agent_session, agent_history)
+                await _block_proxy_for_runtime_failure(
+                    agent_session,
+                    cm_session,
+                    task,
+                    db,
+                    reason=STOP_REASON_OUTPUT_INVALID,
+                    content=(
+                        f"Task '{task.title}' failed: the agent's output did not "
+                        f"match the required schema. {_output_error}"
+                    ),
+                    metadata={
+                        "task_title": task.title,
+                        "agent_nickname": agent_label,
+                        "output_error": _output_error[:2000],
+                        "output_rejections": _output_gate.rejections,
+                    },
+                )
+                return True
+            a_tool = {**a_tool, "output": _output_gate.output}
+            task.output = _output_gate.output
+            db.add(task)
+
         if agent_session.is_open and a_tool is not None:
             # Agent called close_session — its work is done; inform CM.
             # This is the only path that turns the next CM turn into a review.
@@ -5144,6 +5325,13 @@ async def _run_proxy_loop(
                 )
             except Exception as exc:
                 logger.warning("proxy_session: commit_working_tree failed for task %s: %s", task.id, exc)
+
+            if task.pipeline_run_id is not None:
+                # internal design notes E4 (R4): a pipeline node is done when its
+                # output passed the check above — no ChatMaster review per
+                # node; the run gets one final review at the end.
+                await _finish_pipeline_node(agent_session, cm_session, task, room_id, db)
+                break
 
             # Push the result to CM so it can review and decide. Include the
             # system verification block: the CM's own repo snapshot is stale
@@ -6803,6 +6991,7 @@ _NON_DISPATCHABLE_STATES: frozenset[TaskState] = frozenset({
     TaskState.COMPLETED,
     TaskState.CANCELLED,
     TaskState.CONTINUED,
+    TaskState.SKIPPED,
 })
 
 
@@ -6870,6 +7059,18 @@ async def prepare_task_dispatch(
         from app.core.task_deps import refresh_blocked_dispatch_status
 
         await refresh_blocked_dispatch_status(task, db)
+    if (
+        getattr(task, "pipeline_run_id", None) is not None
+        and getattr(task, "pipeline_rendered_at", None) is None
+        and task.dispatch_status == DispatchStatus.READY
+    ):
+        # internal design notes E3: a node runs only with its Inputs filled in.
+        from app.core.pipelines.runs import prepare_pipeline_task
+
+        if not await prepare_pipeline_task(task, db):
+            raise TaskDispatchPreflightError(
+                "inputs_too_large", "the pipeline node's Inputs are over the template limit",
+            )
     if require_ready and task.dispatch_status != DispatchStatus.READY:
         code = (
             "blocked_by_dependencies"
@@ -6973,7 +7174,7 @@ async def _emit_dispatch_failed(
     )
     task.dispatch_status = DispatchStatus.READY
     if task.state == TaskState.IN_PROGRESS:
-        task.state = TaskState.BLOCKED
+        task.state = TaskState.FAILED
     task.updated_at = datetime.utcnow()
     db.add(task)
     try:
@@ -7063,7 +7264,7 @@ async def handle_task_created(
         limit, _contended = await auto_retry_policy(room_id, db)
         if limit is None or task.auto_retry_count > limit:
             reason = task.auto_retry_reason or ""
-            task.state = TaskState.BLOCKED
+            task.state = TaskState.FAILED
             await db.commit()
             notice = (
                 skipped_notice(task, reason, SKIP_ROOM_INACTIVE)

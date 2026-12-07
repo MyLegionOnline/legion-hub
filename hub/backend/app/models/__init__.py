@@ -17,6 +17,7 @@ from .plan import Plan
 from .skill import Skill, SkillFile
 from .market import UserInstalledItem, RoomMcpServer, RoomMcpScope, RoomMcpScopeAgent, AgentSkill, UserDefaultProvision
 from .goal import RoomGoal, GoalStatus
+from .pipeline import PipelineDef, PipelineVersion, PipelineRole, PipelineRun, PipelineTrigger  # noqa: F401 — internal design notes E3, E8
 from .room_variable import RoomVariable  # noqa: F401 — internal design notes Stage 0
 from .provider_connection import ProviderConnection  # noqa: F401 — Settings → Providers, per account
 from .room_environment import RoomEnvironmentConfig, RoomEnvironmentUnlock  # noqa: F401 — Stage 12

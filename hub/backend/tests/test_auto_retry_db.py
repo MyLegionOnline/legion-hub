@@ -99,7 +99,7 @@ async def _interrupted_task(sessions, monkeypatch, *, reason="provider_error", h
             task.id, reason, "The task was interrupted.", db,
             extra_meta={"http_status": 503} if reason == "provider_error" else None,
         )
-        assert task.state == TaskState.BLOCKED
+        assert task.state == TaskState.FAILED
         assert task.auto_retry_at is not None
         assert task.auto_retry_reason == reason
     return user, task, usage.id
@@ -238,7 +238,7 @@ async def test_cancel_scheduled_auto_retry_preserves_the_blocked_task(sessions, 
     async with sessions() as db:
         await run_due_auto_retries(db, now=task.auto_retry_at + timedelta(seconds=1))
         current = await db.get(Task, task.id)
-        assert current.state == TaskState.BLOCKED
+        assert current.state == TaskState.FAILED
         assert current.auto_retry_at is None
         assert current.auto_retry_reason is None
         assert current.auto_retry_count == 1
@@ -296,7 +296,7 @@ async def test_due_attempt_uses_shared_hard_quota_gate(sessions, monkeypatch):
     async with sessions() as db:
         await run_due_auto_retries(db, now=task.auto_retry_at + timedelta(seconds=1))
         current = await db.get(Task, task.id)
-        assert current.state == TaskState.BLOCKED
+        assert current.state == TaskState.FAILED
         assert current.auto_retry_at is None
         assert current.auto_retry_count == 0
         gate.assert_awaited_once_with(task.room_id, db)

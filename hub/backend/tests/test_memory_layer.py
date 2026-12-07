@@ -202,10 +202,20 @@ class TestUserCmP1:
         assert not self._FORBIDDEN & set(layer.keys())
 
     @pytest.mark.asyncio
-    async def test_exact_keys(self):
+    async def test_exact_keys(self, monkeypatch):
+        # A ChatMaster dialogue has no skills section with SKILLS_ON_DEMAND off.
+        monkeypatch.setenv("SKILLS_ON_DEMAND", "off")
         s = _session(kind="user_cm_p1", goal_id=_GOAL_ID, chat_master_agent_id=_AGENT_ID)
         layer = await _build(s)
         assert set(layer.keys()) == self._REQUIRED
+
+    @pytest.mark.asyncio
+    async def test_skills_index_with_on_demand(self, monkeypatch):
+        """internal design notes E1: the CM gets the skills index."""
+        monkeypatch.setenv("SKILLS_ON_DEMAND", "on")
+        s = _session(kind="user_cm_p1", goal_id=_GOAL_ID, chat_master_agent_id=_AGENT_ID)
+        layer = await _build(s)  # _agent_skills is mocked by _mock_helpers
+        assert layer.get("skills")
 
 
 class TestUserCmP2:
@@ -233,10 +243,20 @@ class TestUserCmP2:
         assert not self._FORBIDDEN & set(layer.keys())
 
     @pytest.mark.asyncio
-    async def test_exact_keys(self):
+    async def test_exact_keys(self, monkeypatch):
+        # A ChatMaster dialogue has no skills section with SKILLS_ON_DEMAND off.
+        monkeypatch.setenv("SKILLS_ON_DEMAND", "off")
         s = _session(kind="user_cm_p2", chat_master_agent_id=_AGENT_ID)
         layer = await _build(s)
         assert set(layer.keys()) == self._REQUIRED
+
+    @pytest.mark.asyncio
+    async def test_skills_index_with_on_demand(self, monkeypatch):
+        """internal design notes E1: the CM gets the skills index."""
+        monkeypatch.setenv("SKILLS_ON_DEMAND", "on")
+        s = _session(kind="user_cm_p2", chat_master_agent_id=_AGENT_ID)
+        layer = await _build(s)  # _agent_skills is mocked by _mock_helpers
+        assert layer.get("skills")
 
 
 class TestCmSelfPlan:

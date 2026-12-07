@@ -114,6 +114,7 @@ def _make_task(
     t.state = TaskState.IN_PROGRESS
     t.assigned_agent_id = assigned_agent_id or uuid.uuid4()
     t.goal_id = goal_id or uuid.uuid4()
+    t.pipeline_run_id = None
     t.created_at = datetime.now(timezone.utc)
     t.updated_at = datetime.now(timezone.utc)
     t.dispatch_status = DispatchStatus.READY

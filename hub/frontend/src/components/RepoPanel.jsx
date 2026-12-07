@@ -16,6 +16,7 @@ import { ModalPortal } from './shared';
 import FilePreview from './FilePreview';
 import { previewKind } from '../lib/filePreviewKind';
 import { useGitState } from '../context/GitStateContext';
+import DeploySettings from './DeploySettings';
 
 hljs.registerLanguage('javascript', javascript);
 hljs.registerLanguage('python', python);
@@ -634,7 +635,7 @@ export function GitLinkModal({ roomId, token, gitConfig, onClose, onConfigSaved,
       onClick={onClose}
     >
       <div
-        className="rounded-2xl flex flex-col w-full max-w-md"
+        className="rounded-2xl flex flex-col w-full max-w-md max-h-[90vh]"
         style={{ background: 'var(--bg-panel)', border: '1px solid var(--border)' }}
         onClick={e => e.stopPropagation()}
       >
@@ -648,7 +649,7 @@ export function GitLinkModal({ roomId, token, gitConfig, onClose, onConfigSaved,
         </div>
 
         {/* Body */}
-        <div className="flex flex-col gap-3 px-4 py-4">
+        <div className="flex flex-col gap-3 px-4 py-4 overflow-y-auto min-h-0">
           {/* Provider */}
           <div className="flex gap-2">
             {['github', 'gitlab'].map(p => (
@@ -698,12 +699,12 @@ export function GitLinkModal({ roomId, token, gitConfig, onClose, onConfigSaved,
           </div>
 
           <div className="flex flex-col gap-1">
-            <label className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Webhook signature secret</label>
+            <label className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Incoming webhook secret (GitHub/GitLab → Legion)</label>
             <select className="input-field text-xs py-1.5 px-2 rounded-lg" value={webhookSecretId} onChange={e => setWebhookSecretId(e.target.value)}>
               <option value="">Select a webhook secret</option>
               {secretOptions.filter(s => s.kind === 'git_webhook_secret').map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
             </select>
-            <p className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Webhook payloads are rejected unless GitHub/GitLab signature verification succeeds.</p>
+            <p className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Verifies the repository host’s webhooks that tell this room about new commits; payloads without a valid signature are rejected. Not used for deploys — the deploy hook has its own secret below.</p>
           </div>
 
           {/* Save button */}
@@ -820,6 +821,9 @@ export function GitLinkModal({ roomId, token, gitConfig, onClose, onConfigSaved,
               {status.msg}
             </div>
           )}
+
+          {/* Deploy (internal design notes E2) */}
+          <DeploySettings roomId={roomId} token={token} onClose={onClose} />
         </div>
       </div>
     </div>

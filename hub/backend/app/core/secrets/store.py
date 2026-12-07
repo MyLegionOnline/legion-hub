@@ -543,6 +543,10 @@ class PostgresEncryptedSecretStore:
             # *not* `git_access_token`: that kind is the Room's own
             # full-account PAT, and the two must never be confusable.
             (SecretResourceType.ROOM, SecretPurpose.GIT_DEPLOY): SecretKind.ROOM_ENV,
+            # internal design notes E1 — the deploy hook's signing key.
+            (SecretResourceType.ROOM, SecretPurpose.DEPLOY_HOOK): SecretKind.GIT_WEBHOOK_SECRET,
+            # internal design notes E9 — a pipeline webhook trigger's key.
+            (SecretResourceType.ROOM, SecretPurpose.PIPELINE_WEBHOOK): SecretKind.GIT_WEBHOOK_SECRET,
         }
         # internal design notes Stage 3 — `vps_access` covers both a password and an
         # SSH key under one purpose (different env_name suffixes), so it has
@@ -568,6 +572,8 @@ class PostgresEncryptedSecretStore:
             SecretPurpose.LLM_ROUTER_JEV,
             SecretPurpose.GIT_HTTPS,
             SecretPurpose.GIT_WEBHOOK,
+            SecretPurpose.DEPLOY_HOOK,
+            SecretPurpose.PIPELINE_WEBHOOK,
         } and config not in (None, {}):
             raise SecretAccessDenied("injection configuration is not allowed for this purpose")
         if target.purpose == SecretPurpose.MCP_AUTH_HEADER and config not in (

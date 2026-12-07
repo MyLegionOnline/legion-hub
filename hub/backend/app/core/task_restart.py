@@ -192,7 +192,7 @@ async def restart_task(
                 Task.dispatch_status == DispatchStatus.READY,
                 Task.updated_at == started_at,
             )
-            .values(state=TaskState.BLOCKED, auto_retry_reason=None)
+            .values(state=TaskState.FAILED, auto_retry_reason=None)
         )
         await db.commit()
         logger.info("auto_retry: dispatch for task %s refused: %s", task.id, exc.code)

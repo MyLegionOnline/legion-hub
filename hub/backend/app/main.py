@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,7 +11,7 @@ from prometheus_client import make_asgi_app
 from starlette.routing import Mount
 
 # from app.api.v1 import chatgpt_auth  # Paused until registered browser OAuth is available.
-from app.api.v1 import auth, users, agents, rooms, chat, providers, provider_connections, memory, agent_memory, tasks, git, goals, goal_plans, sessions, skills, workspace, workspace_files, legion_link, user_installed_items, secrets, secrets_internal, personal_mcps, room_config, connectors, connector_ws, router_check, features, registration as registration_api
+from app.api.v1 import auth, users, agents, rooms, chat, providers, provider_connections, memory, agent_memory, tasks, git, goals, goal_plans, pipelines, sessions, skills, workspace, workspace_files, legion_link, user_installed_items, secrets, secrets_internal, personal_mcps, room_config, connectors, connector_ws, router_check, features, registration as registration_api
 from app.core.preview_gateway import PreviewHostDispatch
 from app.core.personal_mcp import PersonalMcpError
 from app.core.workspaced_client import WorkspaceGitBusyError
@@ -84,6 +85,16 @@ async def request_validation_error_handler(request: Request, exc: RequestValidat
             status_code=400 if code == "invalid_json" else 422,
         )
         return JSONResponse(status_code=error.status_code, content={"error": error.as_error()})
+    errors = exc.errors()
+    if any("git_config" in (error.get("loc") or ()) for error in errors):
+        # internal design notes E5 — a refused git_config
+        # carries the deploy hook URL (kept like a secret) or notes that look
+        # like a key; the default 422 would echo them back as ``input``.
+        safe = [
+            {k: v for k, v in error.items() if k not in ("input", "ctx", "url")}
+            for error in errors
+        ]
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(safe)})
     return await request_validation_exception_handler(request, exc)
 
 # Set all CORS enabled origins
@@ -360,6 +371,7 @@ _include(agent_memory.router, prefix="/api/v1/rooms", tags=["agent-memory"])
 _include(tasks.router, prefix="/api/v1/rooms", tags=["tasks"])
 _include(git.router, prefix="/api/v1", tags=["git"])
 _include(goals.router, prefix="/api/v1/rooms", tags=["goals"])
+_include(pipelines.router, prefix="/api/v1/rooms", tags=["pipelines"])
 _include(room_config.router, prefix="/api/v1/rooms", tags=["room-config"])
 _include(connectors.router, prefix="/api/v1/connectors", tags=["connectors"])
 _include(connectors.room_grants_router, prefix="/api/v1/rooms", tags=["connectors"])

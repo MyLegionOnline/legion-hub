@@ -9,6 +9,9 @@ Public API:
     blocking_predecessors           — the predecessors that are still unfinished
     try_unblock_tasks               — unblock tasks whose last predecessor just finished
     get_blocked_dependents          — return BLOCKED tasks that depend on a given task
+    reconcile_dependency_skips      — SKIPPED for tasks whose predecessor failed,
+                                      and back again once it is retried
+    apply_dependency_skips          — reconcile + events, dispatch, goal completion
     emit_checkpoint_request         — publish the interactive CHECKPOINT_REQUEST message
     publish_unblocked_tasks         — TASK_UNBLOCKED/dispatch for regular tasks,
                                       CHECKPOINT_REQUEST for checkpoint tasks
@@ -225,9 +228,11 @@ async def refresh_blocked_dispatch_status(
     check is what keeps such a task from waiting forever. Returns True when the
     task was promoted.
     """
-    from app.models.task import DispatchStatus, TaskDependency
+    from app.models.task import DispatchStatus, TaskDependency, TaskState
 
     if task.dispatch_status != DispatchStatus.BLOCKED:
+        return False
+    if task.state == TaskState.SKIPPED:
         return False
     rows = await db.execute(
         select(TaskDependency.depends_on_id).where(TaskDependency.task_id == task.id)
@@ -269,6 +274,7 @@ async def try_unblock_tasks(
             JOIN task t ON t.id = td.task_id
             WHERE td.depends_on_id = :completed_id
               AND t.dispatch_status = 'blocked'
+              AND t.state <> 'SKIPPED'
               AND NOT EXISTS (
                 SELECT 1
                 FROM task_dependency td2
@@ -309,6 +315,220 @@ async def try_unblock_tasks(
     )
 
     return unblocked
+
+
+def _failing_predecessor_sql() -> str:
+    """SQL condition on ``dep`` (a predecessor row): it will not finish.
+
+    FAILED counts only once no automatic retry is pending — a scheduled retry
+    may still succeed, and skipping the whole chain for a 30-second backoff
+    would only churn the board.
+    """
+    return (
+        "(dep.state IN ('CANCELLED', 'REJECTED', 'SKIPPED') "
+        "OR (dep.state = 'FAILED' AND dep.auto_retry_at IS NULL))"
+    )
+
+
+async def reconcile_dependency_skips(
+    db: AsyncSession,
+    *,
+    room_id: UUID | None = None,
+) -> tuple[list["Task"], list["Task"]]:
+    """Skip tasks whose predecessor will not finish; revert them once it can.
+
+    Level-triggered, so every path that fails, cancels or rejects a task (and
+    every Retry that brings one back) is covered by one call — from the
+    watchdog cycle and right after the known failure points.
+
+    * Skip: a task still waiting to start (draft / waiting_approval / approved
+      / assigned, dispatch_status blocked) with a failing predecessor becomes
+      SKIPPED, remembering the state it waited in. Repeated until the chain is
+      exhausted, so a whole tail is skipped in one call.
+    * Revert: a task SKIPPED for that reason whose predecessors no longer
+      include a failing one goes back to the state it waited in, still
+      dispatch-blocked; if every predecessor has already finished, it is
+      promoted to READY like any other unblocked task.
+
+    Returns ``(skipped, reverted)``; the reverted tasks promoted to READY are
+    those with ``dispatch_status == READY``. Only flushes.
+    """
+    from app.models.task import (
+        STOP_REASON_DEPENDENCY_FAILED,
+        TASK_PRE_START_STATES,
+        Task,
+        TaskState,
+    )
+
+    room_clause = "AND t.room_id = :room_id" if room_id is not None else ""
+    params = {"room_id": str(room_id)} if room_id is not None else {}
+    pre_start = ", ".join(f"'{s.name}'" for s in TASK_PRE_START_STATES)
+
+    skipped: list[Task] = []
+    for _ in range(50):
+        rows = await db.execute(
+            text(f"""
+                SELECT DISTINCT t.id
+                FROM task t
+                JOIN task_dependency td ON td.task_id = t.id
+                JOIN task dep ON dep.id = td.depends_on_id
+                WHERE t.state IN ({pre_start})
+                  AND t.dispatch_status = 'blocked'
+                  AND {_failing_predecessor_sql()}
+                  {room_clause}
+            """),
+            params,
+        )
+        ids = [UUID(str(row[0])) for row in rows.fetchall()]
+        if not ids:
+            break
+        tasks = (
+            await db.execute(
+                select(Task)
+                .where(Task.id.in_(ids))
+                .with_for_update(key_share=True)
+                .execution_options(populate_existing=True)
+            )
+        ).scalars().all()
+        for task in tasks:
+            if task.state not in TASK_PRE_START_STATES:
+                continue
+            task.skipped_from = task.state.value
+            task.state = TaskState.SKIPPED
+            task.stop_reason = STOP_REASON_DEPENDENCY_FAILED
+            db.add(task)
+            skipped.append(task)
+        await db.flush()
+
+    reverted: list[Task] = []
+    # Repeated like the skip pass: reverting one task un-fails the predecessor
+    # of the next one in the chain.
+    for _ in range(50):
+        rows = await db.execute(
+            text(f"""
+                SELECT t.id
+                FROM task t
+                WHERE t.state = 'SKIPPED'
+                  AND t.stop_reason = :reason
+                  {room_clause}
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM task_dependency td
+                    JOIN task dep ON dep.id = td.depends_on_id
+                    WHERE td.task_id = t.id
+                      AND {_failing_predecessor_sql()}
+                  )
+            """),
+            {**params, "reason": STOP_REASON_DEPENDENCY_FAILED},
+        )
+        revert_ids = [UUID(str(row[0])) for row in rows.fetchall()]
+        if not revert_ids:
+            break
+        tasks = (
+            await db.execute(
+                select(Task)
+                .where(Task.id.in_(revert_ids))
+                .with_for_update(key_share=True)
+                .execution_options(populate_existing=True)
+            )
+        ).scalars().all()
+        for task in tasks:
+            if task.state != TaskState.SKIPPED:
+                continue
+            try:
+                previous = TaskState(task.skipped_from or "")
+            except ValueError:
+                previous = TaskState.ASSIGNED if task.assigned_agent_id else TaskState.DRAFT
+            if previous not in TASK_PRE_START_STATES:
+                previous = TaskState.ASSIGNED if task.assigned_agent_id else TaskState.DRAFT
+            task.state = previous
+            task.skipped_from = None
+            task.stop_reason = None
+            db.add(task)
+            reverted.append(task)
+        await db.flush()
+    if reverted:
+        # Reverting can be the last step: the failed predecessor was marked
+        # done by hand, which fires try_unblock_tasks while this task was
+        # still SKIPPED and therefore ignored.
+        for task in reverted:
+            await refresh_blocked_dispatch_status(task, db)
+
+    if skipped or reverted:
+        logger.info(
+            "task_deps: dependency reconcile — skipped %s, reverted %s",
+            [t.id for t in skipped], [t.id for t in reverted],
+        )
+    return skipped, reverted
+
+
+async def apply_dependency_skips(
+    db: AsyncSession,
+    *,
+    room_id: UUID | None = None,
+    source: str = "dependency_reconcile",
+) -> None:
+    """Run :func:`reconcile_dependency_skips`, commit, and tell everyone.
+
+    Emits TASK_STATE_CHANGED for every task that moved (the board repaints
+    from it), dispatches reverted tasks that became READY, and re-checks the
+    goals of skipped tasks — a goal whose tail was skipped can now complete.
+    """
+    from app.core.events import emit_event
+    from app.models.task import DispatchStatus, TaskState
+
+    skipped, reverted = await reconcile_dependency_skips(db, room_id=room_id)
+    if not skipped and not reverted:
+        return
+    await db.commit()
+
+    for task in skipped:
+        await emit_event(
+            room_id=task.room_id,
+            event_type="TASK_STATE_CHANGED",
+            content=f"Task \"{task.title}\" skipped: a task it depends on did not finish.",
+            db=db,
+            task_id=task.id,
+            metadata={
+                "task_title": task.title,
+                "prev_state": task.skipped_from,
+                "task_state": TaskState.SKIPPED.value,
+                "stop_reason": task.stop_reason,
+            },
+        )
+    for task in reverted:
+        await emit_event(
+            room_id=task.room_id,
+            event_type="TASK_STATE_CHANGED",
+            content=f"Task \"{task.title}\" is waiting again: the task it depends on was restarted.",
+            db=db,
+            task_id=task.id,
+            metadata={
+                "task_title": task.title,
+                "prev_state": TaskState.SKIPPED.value,
+                "task_state": task.state.value,
+            },
+        )
+
+    by_room: dict[UUID, list["Task"]] = {}
+    for task in reverted:
+        if task.dispatch_status == DispatchStatus.READY:
+            by_room.setdefault(task.room_id, []).append(task)
+    for rid, ready in by_room.items():
+        try:
+            await publish_unblocked_tasks(ready, rid, db, source=source)
+        except Exception:
+            logger.exception("task_deps: dispatch after revert failed in room %s", rid)
+
+    from app.core.goal_progress import maybe_complete_goal
+
+    goals = {(t.goal_id, t.room_id) for t in skipped if t.goal_id}
+    for goal_id, rid in goals:
+        try:
+            await maybe_complete_goal(goal_id, rid, db)
+        except Exception:
+            logger.exception("task_deps: goal %s completion check failed", goal_id)
+    await db.commit()
 
 
 async def get_blocked_dependents(
@@ -410,6 +630,14 @@ async def publish_unblocked_tasks(
 
     regular: list["Task"] = []
     for task in unblocked:
+        if getattr(task, "pipeline_run_id", None) is not None:
+            # A pipeline node gets its Inputs (upstream outputs) only now that
+            # its predecessors finished; over the limit it fails instead
+            # (internal design notes E3).
+            from app.core.pipelines.runs import prepare_pipeline_task
+
+            if not await prepare_pipeline_task(task, db):
+                continue
         if task.checkpoint_kind:
             await emit_checkpoint_request(
                 room_id, task, db,

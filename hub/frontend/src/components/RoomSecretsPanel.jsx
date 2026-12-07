@@ -1608,8 +1608,8 @@ const SECTIONS = [
   { id: 'servers', label: 'Servers', icon: ShieldAlert },
 ];
 
-export function RoomSecretsPanel({ room, token, onRoomChange }) {
-  const [section, setSection] = useState('variables');
+export function RoomSecretsPanel({ room, token, onRoomChange, initialSection }) {
+  const [section, setSection] = useState(SECTIONS.some(s => s.id === initialSection) ? initialSection : 'variables');
   const [environment, setEnvironment] = useState(null); // Stage 12: null = "all"
   const [vpsAccessMode, setVpsAccessModeLocal] = useState(room?.vps_access_mode || 'readonly');
   // The panel remounts on every visit to this tab and seeds itself from the

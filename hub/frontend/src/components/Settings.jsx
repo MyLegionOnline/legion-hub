@@ -150,9 +150,82 @@ function ProfileTab({ user, onUpdate, token }) {
           {saved ? 'Saved!' : 'Save Changes'}
         </button>
       </form>
+      <TimezoneCard user={user} token={token} onUpdate={onUpdate} />
       {user?.is_owner && <InvitesCard token={token} />}
       <LegionLinkCard token={token} />
       <SourceNotice />
+    </div>
+  );
+}
+
+function timeZones() {
+  try {
+    const zones = Intl.supportedValuesOf('timeZone');
+    return zones.includes('UTC') ? zones : ['UTC', ...zones];
+  } catch {
+    return ['UTC'];
+  }
+}
+
+// The user's time zone (internal design notes R17): pipeline
+// schedules this user saves are read in it. Saved on change.
+function TimezoneCard({ user, token, onUpdate }) {
+  const [zone, setZone] = useState(user?.timezone || 'UTC');
+  const [status, setStatus] = useState(null); // 'saving' | 'saved' | error text
+  const zones = timeZones();
+  const detected = (() => {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return null; }
+  })();
+
+  useEffect(() => { setZone(user?.timezone || 'UTC'); }, [user?.timezone]);
+
+  const save = async (value) => {
+    setZone(value);
+    setStatus('saving');
+    try {
+      const r = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/v1/users/me`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timezone: value === 'UTC' ? '' : value }),
+      });
+      const data = await r.json().catch(() => null);
+      if (!r.ok) {
+        setStatus(typeof data?.detail === 'string' ? data.detail : `HTTP ${r.status}`);
+        return;
+      }
+      onUpdate?.({ timezone: data?.timezone ?? null });
+      setStatus('saved');
+      setTimeout(() => setStatus(null), 2000);
+    } catch (e) {
+      setStatus(e.message || 'Network error');
+    }
+  };
+
+  return (
+    <div className="p-5 rounded-2xl max-w-md space-y-3" style={{ background: 'var(--bg-card)', border: '1px solid var(--border)' }}
+      data-testid="timezone-card">
+      <div>
+        <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>Time zone</p>
+        <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+          Pipeline schedules you save run on this time. Schedules saved earlier keep their time zone.
+        </p>
+      </div>
+      <select value={zone} onChange={(e) => save(e.target.value)} aria-label="Time zone"
+        className="w-full px-4 py-2.5 rounded-xl text-sm outline-none"
+        style={{ background: 'var(--bg-card)', border: '1px solid var(--border)', color: 'var(--text-primary)' }}>
+        {!zones.includes(zone) && <option value={zone}>{zone}</option>}
+        {zones.map(z => <option key={z} value={z}>{z}</option>)}
+      </select>
+      <div className="flex items-center gap-3 text-xs">
+        {detected && detected !== zone && (
+          <button type="button" onClick={() => save(detected)} className="underline" style={{ color: 'var(--accent-light)' }}>
+            Use this device&apos;s time zone ({detected})
+          </button>
+        )}
+        {status === 'saving' && <span style={{ color: 'var(--text-muted)' }}>Saving…</span>}
+        {status === 'saved' && <span style={{ color: '#10b981' }}>Saved</span>}
+        {status && status !== 'saving' && status !== 'saved' && <span style={{ color: '#f87171' }}>{status}</span>}
+      </div>
     </div>
   );
 }

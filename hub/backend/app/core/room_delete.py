@@ -103,6 +103,20 @@ async def delete_room_rows(room: Room, db: AsyncSession) -> None:
     await db.execute(delete(Session).where(Session.room_id == room_id))
 
     await db.execute(delete(Task).where(Task.room_id == room_id))
+    from app.models.pipeline import (
+        PipelineDef, PipelineRole, PipelineRun, PipelineTrigger, PipelineVersion,
+    )
+
+    def_ids = select(PipelineDef.id).where(PipelineDef.room_id == room_id)
+    await db.execute(delete(PipelineRun).where(PipelineRun.room_id == room_id))
+    # E9: webhook keys are generated for their trigger; they go with it.
+    from app.core.pipelines.webhooks import drop_secrets_of_defs
+
+    await drop_secrets_of_defs(db, def_ids)
+    await db.execute(delete(PipelineTrigger).where(PipelineTrigger.def_id.in_(def_ids)))
+    await db.execute(delete(PipelineRole).where(PipelineRole.def_id.in_(def_ids)))
+    await db.execute(delete(PipelineVersion).where(PipelineVersion.def_id.in_(def_ids)))
+    await db.execute(delete(PipelineDef).where(PipelineDef.room_id == room_id))
     await db.execute(delete(ProjectMemory).where(ProjectMemory.room_id == room_id))
     await db.execute(delete(AgentMemory).where(AgentMemory.room_id == room_id))
 

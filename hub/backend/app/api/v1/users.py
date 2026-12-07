@@ -152,6 +152,17 @@ async def update_user_me(
         current_user.hashed_password = security.get_password_hash(user_in.password)
     if user_in.two_factor_enabled is not None:
         current_user.two_factor_enabled = user_in.two_factor_enabled
+    if user_in.timezone is not None:
+        # Schedules already saved keep the zone they were saved with (R17).
+        from app.core.pipelines.cron import CronError, zone
+
+        tz_name = user_in.timezone.strip() or None
+        if tz_name:
+            try:
+                zone(tz_name)
+            except CronError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+        current_user.timezone = tz_name
     
     db.add(current_user)
     await db.commit()

@@ -228,3 +228,44 @@ class RoomVpsDeployKeyRevokedOut(BaseModel):
     forge_key_removed: bool = False
     remote_url: Optional[str] = None
     notes: List[str] = []
+
+
+class DeployMissingOut(BaseModel):
+    code: str
+    severity: str
+    message: str
+    server: Optional[str] = None
+
+
+class DeployServerOut(BaseModel):
+    name: str
+    has_key: bool
+    has_host_key: bool
+    prepared: bool
+    deploy_credential: str
+
+
+class DeploySettingsOut(BaseModel):
+    """E2 — the deploy settings as the form shows them. The hook URL only as
+    ``scheme://host/…``: hosting deploy hooks carry their credential in it."""
+
+    push_main: bool = False
+    hook_url_display: Optional[str] = None
+    hook_signed: bool = False
+    external: bool = False
+    notes: Optional[str] = None
+
+
+class DeployProfileOut(BaseModel):
+    """internal design notes E0 — how this Room deploys."""
+
+    primary: str
+    modes: List[str]
+    plan_rule: str
+    deployers: List[str] = []
+    recommended_deployer: Optional[str] = None
+    missing: List[DeployMissingOut] = []
+    notes: Optional[str] = None
+    repo_branch: Optional[str] = None
+    servers: List[DeployServerOut] = []
+    settings: DeploySettingsOut = DeploySettingsOut()

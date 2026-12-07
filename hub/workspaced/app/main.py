@@ -69,6 +69,8 @@ from app.schemas import (
     GitEnsureBaseBranchesRequest,
     GitRemoteBranchExistsRequest,
     GitCatchUpReleaseRequest,
+    GitFastForwardRequest,
+    GitFastForwardResponse,
     GitCatchUpReleaseResponse,
     GitReleaseRemoteStatusResponse,
     GitRemoteBranchExistsResponse,
@@ -956,6 +958,18 @@ async def git_catch_up_release_workspace(room_id: str, req: GitCatchUpReleaseReq
     from app.git_ops import git_catch_up_release
     result = await asyncio.to_thread(git_catch_up_release, room_id, req.remote_url, req.token)
     return GitCatchUpReleaseResponse(**result)
+
+
+@app.post(
+    "/workspaces/{room_id}/git/fast-forward",
+    response_model=GitFastForwardResponse,
+    dependencies=[Depends(verify_token)],
+)
+async def git_fast_forward_workspace(room_id: str, req: GitFastForwardRequest):
+    """Fast-forward a branch to a ref it is an ancestor of; never merges."""
+    from app.git_ops import git_fast_forward_branch
+    result = await asyncio.to_thread(git_fast_forward_branch, room_id, req.branch, req.to_ref)
+    return GitFastForwardResponse(**result)
 
 
 @app.get(

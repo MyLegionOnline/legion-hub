@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
 
-_TERMINAL_STATES = frozenset({"completed", "cancelled", "continued", "rejected"})
+_TERMINAL_STATES = frozenset({"completed", "cancelled", "continued", "rejected", "skipped"})
 
 
 def task_worktrees_enabled() -> bool:

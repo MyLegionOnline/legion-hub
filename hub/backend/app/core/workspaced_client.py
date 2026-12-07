@@ -658,6 +658,26 @@ async def git_catch_up_release(
         return r.json()
 
 
+async def git_fast_forward_branch(
+    room_id: str, branch: str, to_ref: str = "refs/heads/main"
+) -> dict[str, Any]:
+    """Fast-forward ``branch`` to ``to_ref`` when it is an ancestor (never a merge).
+
+    ``{ok, state, branch_sha, target_sha, error}``; ``state`` is one of
+    ``up_to_date`` / ``fast_forwarded`` / ``diverged`` /
+    ``checked_out_elsewhere`` / ``missing`` / ``ff_failed``.
+    Raises ``WorkspaceGitBusyError`` when the room lock was held.
+    """
+    async with _client() as c:
+        r = await c.post(
+            f"/workspaces/{room_id}/git/fast-forward",
+            json={"branch": branch, "to_ref": to_ref},
+        )
+        _raise_if_busy(r)
+        r.raise_for_status()
+        return r.json()
+
+
 async def git_release_remote_status(room_id: str, working_branch: str) -> dict[str, Any] | None:
     """``{remote_sha, main_behind, working_behind}`` against the last fetched
     remote ``main`` — no network. ``None`` when unknown or on any error."""

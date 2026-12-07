@@ -270,7 +270,13 @@ REGISTRY = ToolRegistry()
 # session (they mutate that session's own pending history). They carry the
 # "agent"/"cm" roles for the direct-session loop but must never be offered to
 # proxy sessions, cm_self_plan decomposition, or run_subtask children.
-DIALOGUE_ONLY_TOOLS = frozenset({"merge_draft"})
+# The pipeline_* tools (internal design notes E7) belong to the
+# person's ChatMaster dialogue: a reviewing ChatMaster never starts or edits one.
+DIALOGUE_ONLY_TOOLS = frozenset({
+    "merge_draft",
+    "pipeline_list", "pipeline_get", "pipeline_validate", "pipeline_propose", "pipeline_run",
+    "pipeline_triggers", "pipeline_trigger_propose",
+})
 
 
 def strip_dialogue_only(schemas: list[dict[str, Any]] | None) -> list[dict[str, Any]]:

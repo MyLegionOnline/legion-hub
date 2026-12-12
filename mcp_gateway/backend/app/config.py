@@ -66,6 +66,8 @@ MCP_VISION_AUTH_TOKEN = os.getenv("MCP_VISION_AUTH_TOKEN", "")
 # shared internal service exactly like mcp-vision — its bearer token lives in
 # Gateway configuration, never in the Market catalog record.
 MCP_VPS_AUTH_TOKEN = os.getenv("MCP_VPS_AUTH_TOKEN", "")
+# mcp-telegram (internal design notes, stage 5), same shape.
+MCP_TELEGRAM_AUTH_TOKEN = os.getenv("MCP_TELEGRAM_AUTH_TOKEN", "")
 MCP_VISION_ADMIN_TOKEN = os.getenv("MCP_VISION_ADMIN_TOKEN", "")
 MCP_VISION_ADMIN_URL = os.getenv("MCP_VISION_ADMIN_URL", "http://mcp-vision:3000/admin/config")
 # internal design notes §3.13/Stage 9 — the operator's *declared* egress posture for

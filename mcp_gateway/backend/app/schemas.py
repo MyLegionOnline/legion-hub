@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
@@ -88,6 +89,35 @@ class DiscoveryResponse(BaseModel):
     correlation_id: str
 
 
+#: Longest room or pipeline name handed to a tenant-aware MCP.
+CONTEXT_NAME_MAX = 100
+_CONTROL_RUN = re.compile(r"[\x00-\x20\x7f-\x9f  ]+")
+
+
+def _context_name(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("must be a string")
+    text = _CONTROL_RUN.sub(" ", value).strip()[:CONTEXT_NAME_MAX].rstrip()
+    return text or None
+
+
+class ExecuteContext(BaseModel):
+    """Where the call comes from, as the Hub saw it
+    (internal design notes, stage 4). Goes to a
+    tenant-aware MCP in ``_meta`` only. A longer name is cut, not refused:
+    a notification still goes out under a shortened header."""
+
+    room_name: str | None = None
+    pipeline_name: str | None = None
+
+    @field_validator("room_name", "pipeline_name", mode="before")
+    @classmethod
+    def one_short_line(cls, value: Any) -> str | None:
+        return _context_name(value)
+
+
 class ExecuteRequest(BaseModel):
     installed_item_id: UUID
     market_item_id: UUID | None = None
@@ -103,6 +133,7 @@ class ExecuteRequest(BaseModel):
     # verify endpoint so a direct call bypassing Hub's reservation step can be
     # told apart from a legitimate one.
     call_id: UUID | None = None
+    context: ExecuteContext | None = None
 
     @field_validator("custom_config")
     @classmethod

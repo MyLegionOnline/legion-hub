@@ -137,7 +137,19 @@ def test_a_paid_call_is_reserved_in_market_and_settled(fake_market, upstream):
     assert reserve["call_id"] == str(call_id)
     assert fake_market.spends[str(call_id)]["status"] == "settled" and fake_market.balance == 1_500
     # A tenant-aware MCP sees the account, never the user id the foreign Hub claimed.
-    assert seen[0]["meta"] == {"user_id": "legion-account:acct-1", "room_id": "room-1"}
+    assert seen[0]["meta"] == {"user_id": "legion-account:acct-1", "room_id": "room-1", "account_id": "acct-1"}
+
+
+def test_a_key_call_hands_the_room_and_pipeline_names_on(fake_market, upstream):
+    """Telegram notifier stage 4: the names come from the body, the account
+    from the key — an account id in the body does not count."""
+    seen, _ = upstream
+    with TestClient(app) as client:
+        response = _execute(client, context={"room_name": "Blog", "pipeline_name": "Nightly",
+                                             "account_id": "someone-else"})
+    assert response.status_code == 200, response.text
+    assert seen[0]["meta"] == {"user_id": "legion-account:acct-1", "room_id": "room-1", "account_id": "acct-1",
+                               "room_name": "Blog", "pipeline_name": "Nightly"}
 
 
 def test_no_credits_refuses_before_the_upstream_is_called(fake_market, upstream):

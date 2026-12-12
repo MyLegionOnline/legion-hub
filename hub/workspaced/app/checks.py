@@ -54,6 +54,7 @@ async def run_checks(
     exec_fn: ExecFn,
     env: dict[str, str] | None = None,
     tree: str | None = None,
+    checks_from_shared: bool = False,
 ) -> dict[str, Any]:
     """Run the room's declared checks for ``scope`` ("quick" | "full").
 
@@ -68,8 +69,14 @@ async def run_checks(
 
     Returns ``{passed, ran, scope, results, error}``. ``ran`` is False when the
     room declared no matching checks — backward-compatible "no CI configured".
+
+    ``checks_from_shared`` (internal design notes E6) reads
+    the declared checks from the room's shared tree even though they run in
+    ``tree``: a merge preview is checked against what the working branch
+    declares, so a branch cannot drop a check on its way in.
     """
-    checks = _select(get_checks(room_id, tree=tree) if tree else get_checks(room_id), scope)
+    from_tree = tree if tree and not checks_from_shared else None
+    checks = _select(get_checks(room_id, tree=from_tree) if from_tree else get_checks(room_id), scope)
     if not checks:
         return {"passed": True, "ran": False, "scope": scope, "results": [], "error": None}
 
@@ -111,3 +118,77 @@ async def run_checks(
             passed = False
 
     return {"passed": passed, "ran": True, "scope": scope, "results": results, "error": None}
+
+
+async def run_merge_preview_checks(
+    room_id: str,
+    branch: str,
+    target: str,
+    scope: str,
+    timeout_sec: int,
+    *,
+    exec_for_tree: Callable[[str], ExecFn],
+    strategy: str | None = None,
+    env: dict[str, str] | None = None,
+    message: str | None = None,
+) -> dict[str, Any]:
+    """internal design notes E6 — run the checks on the merge result.
+
+    ``git_merge_preview`` gives the commit ``branch → target`` would produce
+    (no ref moves); the room's declared checks for ``scope`` run in a throwaway
+    detached worktree on it; the tree and the preview ref are dropped after.
+    ``exec_for_tree(name)`` returns the ``exec_fn`` that runs a command inside
+    that tree.
+
+    Returns ``{preview, checks}``: ``preview`` is ``git_merge_preview``'s answer
+    (``tips`` are what the real merge must still find, ``conflict`` /
+    ``already_merged`` / ``busy`` mean no checks ran) and ``checks`` the
+    ``run_checks`` verdict or ``None``. No declared checks → ``ran: False``
+    without building a tree.
+    """
+    import asyncio
+
+    from app import git_ops
+
+    preview = await asyncio.to_thread(
+        git_ops.git_merge_preview, room_id, branch, target, strategy=strategy, message=message,
+    )
+    if not preview.get("ok") or not preview.get("sha"):
+        return {"preview": preview, "checks": None}
+
+    ref = preview.get("ref")
+    try:
+        if not _select(get_checks(room_id), scope):
+            return {
+                "preview": preview,
+                "checks": {"passed": True, "ran": False, "scope": scope, "results": [], "error": None},
+            }
+        try:
+            built = await asyncio.to_thread(git_ops.preview_tree_add, room_id, preview["id"], preview["sha"])
+        except Exception as exc:  # noqa: BLE001 — reported as a check error, never a silent pass
+            logger.warning("merge preview tree for room %s failed: %s", room_id, exc)
+            return {
+                "preview": preview,
+                "checks": {
+                    "passed": False, "ran": True, "scope": scope, "results": [],
+                    "error": f"could not build the merge preview tree: {exc}",
+                },
+            }
+        name = built["tree"]
+        try:
+            outcome = await run_checks(
+                room_id, scope=scope, ref=None, timeout_sec=timeout_sec,
+                exec_fn=exec_for_tree(name), env=env, tree=name, checks_from_shared=True,
+            )
+        finally:
+            try:
+                await asyncio.to_thread(git_ops.preview_tree_remove, room_id, name)
+            except Exception as exc:  # noqa: BLE001 — a stale tree is swept by the next preview
+                logger.warning("merge preview tree %s of room %s not removed: %s", name, room_id, exc)
+        return {"preview": preview, "checks": outcome}
+    finally:
+        if ref:
+            try:
+                await asyncio.to_thread(git_ops.git_drop_merge_preview, room_id, ref)
+            except Exception as exc:  # noqa: BLE001 — swept as stale later
+                logger.warning("merge preview ref %s of room %s not dropped: %s", ref, room_id, exc)

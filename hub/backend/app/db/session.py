@@ -1119,6 +1119,16 @@ END $$""",
     # additive; no FK — sessions are pruned on their own cycle.
     "ALTER TABLE room_goal ADD COLUMN IF NOT EXISTS origin_session_id UUID",
     "CREATE INDEX IF NOT EXISTS ix_room_goal_origin_session ON room_goal(origin_session_id)",
+    # ── internal design notes E3: divergence review for a goal ──
+    # A conflicting goal → working branch merge parks the goal with the same
+    # states as task.divergence_state; the rework resolution records its task.
+    "ALTER TABLE room_goal ADD COLUMN IF NOT EXISTS divergence_state VARCHAR",
+    "ALTER TABLE room_goal ADD COLUMN IF NOT EXISTS divergence_rework_task_id UUID",
+    # ── internal design notes E6: checks on the merge result ──
+    # NULL / "conflict" (git cannot merge) | "checks_failed" (it merges, the
+    # room's checks fail on the result). Nullable, additive.
+    "ALTER TABLE task ADD COLUMN IF NOT EXISTS divergence_kind VARCHAR",
+    "ALTER TABLE room_goal ADD COLUMN IF NOT EXISTS divergence_kind VARCHAR",
     # ── internal design notes Stage 0: model + migrations ────────────
     # Non-secret Room configuration variables (plaintext). Values are safe to
     # show in the UI and to materialise into every exec env. Secrets live in

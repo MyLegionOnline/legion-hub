@@ -130,6 +130,79 @@ _SYSTEM_PROMPT = (
     "skill must be followed. Write in the user's language, to the point, no filler. Return strictly the structured_output structure."
 )
 
+# internal design notes E6 — the branch merges without a
+# textual conflict, but the room's checks fail on the merge result.
+CHECKS_SYSTEM_PROMPT = (
+    "You are ChatMaster. A branch merges into its base without a textual conflict, but the room's "
+    "declared checks (build, tests, lint) FAIL on the merge result, so Legion merged nothing. Typical "
+    "cause: both sides changed the same thing in different places (two versions of one function, a "
+    "renamed symbol still used by the other side, a changed signature). Analyze the data package — "
+    "the failing checks and their output, the commits and files of both sides — and explain in plain "
+    "language what breaks after the merge and why. Then for each option state the concrete consequence: "
+    "take_branch — merge anyway WITHOUT the checks (the base is left broken until someone fixes it); "
+    "rework — a separate task merges the base into its branch, fixes the failure and lands through the "
+    "usual checks; delete_branch — drop the branch (a backup tag stays). Give a recommendation; rework "
+    "is usually right. In conflict_explanation name the failing check and the exact cause. If you "
+    "recommend rework, rework_brief must quote the failing check, name the files and say what to change "
+    "so both sides keep working. Write in the user's language, to the point, no filler. Return strictly "
+    "the structured_output structure."
+)
+
+
+def checks_failure_block(meta: dict | None) -> list[str]:
+    """Digest lines for the checks that failed on the merge result."""
+    if not meta:
+        return ["Checks failed on the merge result (the log is not available any more)."]
+    lines = [
+        "",
+        f"CHECKS FAILED ON THE MERGE RESULT ({meta.get('scope') or 'quick'}): "
+        f"{', '.join(meta.get('failed_checks') or []) or 'see the output'}",
+        "The branch merges without a textual conflict; the result does not pass the checks.",
+    ]
+    tail = (meta.get("tail") or "").strip()
+    if tail:
+        lines += ["Output of the failing checks (end):", tail[-4000:]]
+    return lines
+
+
+def checks_rework_brief(meta: dict | None, *, branch: str | None, base: str | None) -> str:
+    failed = ", ".join((meta or {}).get("failed_checks") or []) or "the room's checks"
+    tail = ((meta or {}).get("tail") or "").strip()
+    brief = (
+        f"After merging with {base or 'the base'}, {failed} fail(s) on the result of branch {branch or '?'}. "
+        f"Merge {base or 'the base'} into your task branch (`git merge {base or '<base>'}`), find what the two "
+        "sides broke together (a duplicate definition, a renamed or changed symbol) and fix it so that "
+        "both sides keep working; run the checks before you finish."
+    )
+    if tail:
+        brief += f"\n\nOutput of the failing checks (end):\n```\n{tail[-1500:]}\n```"
+    return brief
+
+
+def checks_fallback_analysis(meta: dict | None, *, branch: str | None, base: str | None, report: dict) -> dict:
+    failed = ", ".join((meta or {}).get("failed_checks") or []) or "the checks"
+    return {
+        **fallback_report_facts(report or {}, branch_label="the branch", base_label="the base"),
+        "conflict_explanation": (
+            f"No textual conflict: {failed} fail(s) on the merge result of {branch or '?'} → {base or '?'}."
+            + (f"\n{(meta or {}).get('tail', '')[-800:]}" if (meta or {}).get("tail") else "")
+        ),
+        "summary": (
+            f"Branch {branch or '?'} merges into {base or 'the base'} without a conflict, but {failed} "
+            "fail(s) on the result — nothing was merged."
+        ),
+        "recommendation": "rework",
+        "recommendation_reason": "A merge that breaks the checks needs a fix on top of both sides.",
+        "take_branch_consequence": (
+            f"The branch is merged into {base or 'the base'} without the checks: {failed} will fail there "
+            "until someone fixes it."
+        ),
+        "rework_consequence": f"A new task merges {base or 'the base'} into its branch and fixes the failure.",
+        "delete_branch_consequence": "The branch's work goes to a backup tag and out of active development.",
+        "rework_brief": checks_rework_brief(meta, branch=branch, base=base),
+    }
+
+
 # Path-like tokens in a task's title/description — mockups, design specs and the
 # code the task touches. The rework brief loses these when it is a paraphrase,
 # so the fresh task carries them through verbatim (see ``_source_context_block``).
@@ -343,7 +416,11 @@ def _redundant_analysis(base: str | None, branch: str | None) -> dict:
 
 
 async def build_divergence_context(room_id: "UUID | str", task: Task, db: AsyncSession) -> dict:
-    """Fetch the workspaced divergence report and render the model digest."""
+    """Fetch the workspaced divergence report and render the model digest.
+
+    A ``checks_failed`` divergence (E6) adds the failing checks and their output
+    to the digest; ``kind`` and ``checks`` carry it to the analysis."""
+    from app.core.merge_checks import KIND_CHECKS_FAILED, is_checks_failed, latest_checks_failure
     from app.core.room_git_flow import _task_base_branch, task_branch_name
 
     branch = task.branch_name or task_branch_name(task.id)
@@ -355,7 +432,13 @@ async def build_divergence_context(room_id: "UUID | str", task: Task, db: AsyncS
     if (task.description or "").strip():
         context.append(f"Brief: {_clip(task.description, 2000)}")
     digest = build_review_digest(report, branch_label="task branch", base_label="base", context=context)
-    return {"branch": branch, "base": base, "report": report, "digest": digest}
+    if not is_checks_failed(task):
+        return {"branch": branch, "base": base, "report": report, "digest": digest, "kind": "conflict"}
+    ev = await latest_checks_failure(db, task_id=task.id)
+    checks = (ev.event_metadata or {}) if ev else None
+    digest = "\n".join([digest, *checks_failure_block(checks)])
+    return {"branch": branch, "base": base, "report": report, "digest": digest,
+            "kind": KIND_CHECKS_FAILED, "checks": checks}
 
 
 # ── Deterministic fallback (no LLM) ─────────────────────────────────────────
@@ -423,6 +506,14 @@ async def _analyse(room, task: Task, ctx: dict, db: AsyncSession) -> dict:
     # No divergence left to reason about — a rework already folded the work in.
     if (ctx.get("report") or {}).get("redundant"):
         return _redundant_analysis(ctx.get("base"), ctx.get("branch"))
+    if ctx.get("kind") == "checks_failed":
+        return await analyse_with_chatmaster(
+            room, db, digest=ctx["digest"], prompt=CHECKS_SYSTEM_PROMPT, schema=_ANALYSIS_SCHEMA,
+            default_decision="rework",
+            fallback=lambda: checks_fallback_analysis(
+                ctx.get("checks"), branch=ctx.get("branch"), base=ctx.get("base"), report=ctx["report"],
+            ),
+        )
     return await analyse_with_chatmaster(
         room, db, digest=ctx["digest"], prompt=_SYSTEM_PROMPT, schema=_ANALYSIS_SCHEMA,
         default_decision="rework", fallback=lambda: _fallback_analysis(ctx["report"]),
@@ -562,6 +653,7 @@ async def run_divergence_review(room_id: "UUID | str", task_id: "UUID | str", db
     base = None
     analysis: dict
     report_summary: dict = {}
+    kind = getattr(task, "divergence_kind", None) or "conflict"
 
     async def _do_analysis() -> tuple[dict, dict, str | None, str | None]:
         room = await _load_room(rid, db)
@@ -597,6 +689,8 @@ async def run_divergence_review(room_id: "UUID | str", task_id: "UUID | str", db
         "base": base,
         "analysis": analysis,
         "report": report_summary,
+        # E6: "checks_failed" — take_branch merges without the checks.
+        "kind": kind,
     }, default=str))
 
     await emit_event(
@@ -644,6 +738,14 @@ async def _maybe_complete_goal(rid: UUID, task: Task, db: AsyncSession) -> None:
         await maybe_complete_goal(task.goal_id, rid, db)
     except Exception as exc:  # noqa: BLE001 - the merge itself already happened
         logger.warning("divergence: goal %s completion check failed: %s", task.goal_id, exc)
+
+
+async def _reconcile_room(rid: UUID, db: AsyncSession) -> None:
+    """internal design notes E2 — a resolution moves a base or
+    drops a branch: the room's other divergences are re-read against git."""
+    from app.core.branch_reconcile import reconcile_after_git_change
+
+    await reconcile_after_git_change(rid, db)
 
 
 async def _release_task_tree(rid: UUID, task: Task, db: AsyncSession) -> None:
@@ -695,15 +797,28 @@ async def resolve_divergence(
         await _release_task_tree(rid, task, db)
 
     if decision == "take_branch":
+        from app.core.merge_checks import is_checks_failed, merge_with_checks
         from app.core.room_git_flow import keep_live_head
 
+        # E6: a conflict taken over with ``-X theirs`` still has to pass the
+        # checks on the result; a branch parked *because* the checks failed is
+        # merged without them — the person chose that knowingly (recorded).
+        forced = is_checks_failed(task)
         async with keep_live_head(rid, db, merged_branch=branch):
-            merge = await wsd.merge_workspace_branch(
-                str(rid), branch, target=base, theirs=True,
+            merge = await merge_with_checks(
+                rid, db, branch=branch, target=base, strategy="theirs", scope="quick",
                 message=f"divergence: take {branch} over {base} — {task.title}",
+                task=task, force=forced,
             )
         if merge.get("busy"):
             return {"ok": False, "detail": "the working tree is busy, try again"}
+        if merge.get("checks_failed"):
+            await db.commit()
+            return {
+                "ok": False,
+                "detail": "the checks fail on the merged result — nothing was merged; "
+                "run the divergence review again to see the failure",
+            }
         if merge.get("conflict") or not merge.get("ok"):
             return {
                 "ok": False,
@@ -717,21 +832,25 @@ async def resolve_divergence(
         await db.flush()
         await _emit_resolved(
             rid, task, decision,
-            f"The version of branch {branch} was accepted into {base} in full.",
+            f"The version of branch {branch} was accepted into {base} in full"
+            + (" without the checks on the merge result." if forced else "."),
             db, branch=branch, target=base, merge_commit=task.merge_commit,
+            merge_checks=merge.get("merge_checks"),
         )
         await emit_event(
             room_id=rid, event_type="TASK_MERGED",
             content=f"Task '{task.title}' merged into {base} (divergence resolution).",
             db=db, task_id=task.id,
             metadata={"task_id": str(task.id), "branch": branch, "target": base,
-                      "merge_commit": task.merge_commit, "via": "divergence_take_branch"},
+                      "merge_commit": task.merge_commit, "via": "divergence_take_branch",
+                      "merge_checks": merge.get("merge_checks")},
         )
         from app.core.remote_divergence import close_merged_pull_rework
 
         await close_merged_pull_rework(rid, task, base, task.merge_commit, db)
         await _maybe_complete_goal(rid, task, db)
         await db.commit()
+        await _reconcile_room(rid, db)
         return {"ok": True, "decision": decision, "detail": "merged", "merge_commit": task.merge_commit}
 
     if decision == "delete_branch":
@@ -757,6 +876,7 @@ async def resolve_divergence(
         )
         await _maybe_complete_goal(rid, task, db)
         await db.commit()
+        await _reconcile_room(rid, db)
         return {"ok": True, "decision": decision, "detail": "deleted",
                 "backup_ref": res.get("backup_ref")}
 
@@ -790,7 +910,15 @@ async def _spawn_rework_task(rid: UUID, task: Task, base: str, note: str | None,
         .limit(1)
     )).scalars().first()
     analysis = (ev.event_metadata or {}).get("analysis", {}) if ev else {}
-    brief = analysis.get("rework_brief") or (
+    brief = analysis.get("rework_brief")
+    if not brief and getattr(task, "divergence_kind", None) == "checks_failed":
+        from app.core.merge_checks import latest_checks_failure
+
+        failure = await latest_checks_failure(db, task_id=task.id)
+        brief = checks_rework_brief(
+            (failure.event_metadata or {}) if failure else None, branch=task.branch_name, base=base,
+        )
+    brief = brief or (
         f"Carry the needed edits of branch {task.branch_name} over to the current {base}, "
         f"without rolling back the base's changes. You must rebase onto {base}."
     )

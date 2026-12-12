@@ -47,6 +47,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Callable
 
 logger = logging.getLogger("workspaced.git.lock")
 
@@ -75,6 +76,21 @@ _local = threading.local()
 # Locks this process holds right now (any thread).
 _held: set[str] = set()
 _held_guard = threading.Lock()
+
+
+# internal design notes E5 — a watcher over the refs Legion
+# moves itself. ``before(room_id)`` runs right after the outermost acquire and
+# returns a state (``None`` = nothing to watch); ``after(room_id, state)`` runs
+# right before the release. The guarded-refs check uses it to tell Legion's
+# own merges apart from an agent's (``git_ops.git_restore_guarded_refs``).
+_ref_watch: tuple[Callable[[str], Any], Callable[[str, Any], None]] | None = None
+
+
+def set_ref_watch(
+    before: Callable[[str], Any] | None, after: Callable[[str, Any], None] | None
+) -> None:
+    global _ref_watch
+    _ref_watch = (before, after) if before and after else None
 
 
 class GitWorkspaceBusyError(RuntimeError):
@@ -247,10 +263,22 @@ def room_git_lock(room_id: str, timeout: float | None = None):
         time.sleep(_POLL_INTERVAL)
 
     depths[room_id] = 1
+    watch = _ref_watch
+    watched = None
     try:
         _ensure_lock_ignored(room_id)
+        if watch is not None:
+            try:
+                watched = watch[0](room_id)
+            except Exception:  # noqa: BLE001 — a watcher never breaks a git op
+                logger.warning("room_git_lock: ref watch failed for room %s", room_id, exc_info=True)
         yield
     finally:
+        if watch is not None and watched is not None:
+            try:
+                watch[1](room_id, watched)
+            except Exception:  # noqa: BLE001
+                logger.warning("room_git_lock: ref watch failed for room %s", room_id, exc_info=True)
         depths[room_id] = 0
         _release(path, token)
         with _held_guard:

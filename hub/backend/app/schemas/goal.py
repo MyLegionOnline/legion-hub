@@ -36,6 +36,10 @@ class GoalOut(BaseModel):
     review_ci_status: Optional[str] = None
     # internal design notes Stage 4 — goal branch last pushed to remote.
     review_branch_pushed_at: Optional[datetime] = None
+    # internal design notes E3 — goal → working branch conflict review.
+    divergence_state: Optional[str] = None
+    divergence_kind: Optional[str] = None
+    divergence_rework_task_id: Optional[UUID] = None
 
     model_config = {"from_attributes": True}
 

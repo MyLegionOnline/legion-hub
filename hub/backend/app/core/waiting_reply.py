@@ -227,9 +227,15 @@ async def _approve_task(room: Room, user: User, task: Task, db: AsyncSession) ->
         task.state = TaskState.WAITING_REVIEW
         db.add(task)
         await db.flush()
+        # internal design notes E6 — or the checks fail on the result.
+        reason = (
+            "the checks fail on the merge result"
+            if merge.get("checks_failed")
+            else "the branch diverged from the base"
+        )
         await _post(
             room.id,
-            f"Could not merge '{task.title}': the branch diverged from the base (manual reconciliation needed). "
+            f"Could not merge '{task.title}': {reason} (manual reconciliation needed). "
             "The task stayed in review.",
             db, task.id,
         )

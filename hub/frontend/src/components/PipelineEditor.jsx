@@ -10,9 +10,9 @@ import { ArrowDown, ArrowUp, Plus, Trash2, AlertTriangle, CheckCircle, Loader2, 
 import { pipelinesRequest, responseErrors } from '../api/pipelines';
 import { pt } from '../lib/pipelinesI18n';
 import {
-  NODE_AGENT, NODE_APPROVAL, NODE_GROUP, MAX_GROUP_ITEMS, DEFAULT_SETTINGS, FIELD_TYPES, INPUT_FIELD_TYPES,
+  NODE_AGENT, NODE_APPROVAL, NODE_GROUP, MAX_GROUP_ITEMS, MAX_WHEN_CHARS, DEFAULT_SETTINGS, FIELD_TYPES, INPUT_FIELD_TYPES,
   emptySpec, newNode, changeNodeType, cleanSpec, renameKey, removeKey, renameRole,
-  schemaToFields, fieldsToSchema, arraySources, availableRefs, errorsByPath, downstreamKeys,
+  schemaToFields, fieldsToSchema, arraySources, availableRefs, whenRefs, whenProblem, errorsByPath, downstreamKeys,
 } from '../lib/pipelineSpec';
 import { PipelineGraph } from './PipelineGraph';
 import { inputCls, inputStyle } from '../lib/pipelineUi';
@@ -21,11 +21,41 @@ const labelCls = 'block text-[11px] font-medium mb-1';
 const labelStyle = { color: 'var(--text-secondary)' };
 const TYPE_LABEL = { string: 'tString', number: 'tNumber', integer: 'tInteger', boolean: 'tBoolean', string_list: 'tStringList', list: 'tList', object: 'tObject' };
 
-function FieldErrors({ errors }) {
+function FieldErrors({ errors, warning = false }) {
   if (!errors?.length) return null;
   return (
-    <div className="mt-1 flex flex-col gap-0.5" data-testid="field-error">
-      {errors.map((e, i) => <p key={i} className="text-[11px]" style={{ color: '#f87171' }}>{e}</p>)}
+    <div className="mt-1 flex flex-col gap-0.5" data-testid={warning ? 'field-warning' : 'field-error'}>
+      {errors.map((e, i) => <p key={i} className="text-[11px]" style={{ color: warning ? '#f59e0b' : '#f87171' }}>{e}</p>)}
+    </div>
+  );
+}
+
+/* "Run only when": a condition over the input and earlier outputs (no {{ }}). */
+function WhenField({ node, spec, groupKey, set, errors, warnings }) {
+  const value = node.when || '';
+  const local = whenProblem(value);
+  const refs = whenRefs(spec, node.key, groupKey);
+  const bad = local || errors?.length;
+  return (
+    <div data-testid={`when-${node.key}`}>
+      <label className={labelCls} style={labelStyle} htmlFor={`when-input-${groupKey || ''}-${node.key}`}>{pt('when')}</label>
+      <input id={`when-input-${groupKey || ''}-${node.key}`} value={value} spellCheck={false}
+        placeholder={pt('whenPlaceholder')} aria-label={pt('when')} maxLength={MAX_WHEN_CHARS + 50}
+        className={`${inputCls} font-mono`} style={{ ...inputStyle, borderColor: bad ? '#f87171' : 'var(--border)' }}
+        onChange={(ev) => set({ when: ev.target.value })} />
+      <p className="text-[10px] mt-0.5" style={{ color: 'var(--text-muted)' }}>{pt('whenHint')}</p>
+      {refs.length > 0 && (
+        <div className="flex flex-wrap gap-1 mt-1 items-center">
+          <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{pt('whenRefsHint')}</span>
+          {refs.map(r => (
+            <button type="button" key={r} className="text-[10px] font-mono px-1.5 py-0.5 rounded"
+              style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)' }}
+              onClick={() => set({ when: r })}>{r}</button>
+          ))}
+        </div>
+      )}
+      <FieldErrors errors={[...(local ? [pt(local)] : []), ...(errors || [])]} />
+      <FieldErrors errors={warnings} warning />
     </div>
   );
 }
@@ -171,7 +201,7 @@ function KeyInput({ value, onCommit, error }) {
   );
 }
 
-function NodeCard({ node, path, spec, setSpec, updateNode, siblings, siblingNodes, groupKey, index, count, move, errs }) {
+function NodeCard({ node, path, spec, setSpec, updateNode, siblings, siblingNodes, groupKey, index, count, move, errs, warnMap = {} }) {
   const e = (field) => errs[`${path}.${field}`];
   const nodeErrors = errs[path];
   const set = (patch) => updateNode({ ...node, ...patch });
@@ -308,6 +338,9 @@ function NodeCard({ node, path, spec, setSpec, updateNode, siblings, siblingNode
         </div>
       )}
 
+      <WhenField node={node} spec={spec} groupKey={groupKey} set={set}
+        errors={e('when')} warnings={warnMap[`${path}.when`]} />
+
       {node.type === NODE_AGENT && (
         <>
           <div>
@@ -372,7 +405,7 @@ function NodeCard({ node, path, spec, setSpec, updateNode, siblings, siblingNode
           <FieldErrors errors={e('nodes')} />
           {(node.nodes || []).map((child, j) => (
             <NodeCard key={`${j}-${child.key}`} node={child} path={`${path}.nodes[${j}]`} spec={spec} setSpec={setSpec}
-              groupKey={node.key} index={j} count={(node.nodes || []).length} errs={errs}
+              groupKey={node.key} index={j} count={(node.nodes || []).length} errs={errs} warnMap={warnMap}
               siblings={(node.nodes || []).map(c => c.key)} siblingNodes={node.nodes || []}
               move={(dir) => {
                 const kids = [...(node.nodes || [])];
@@ -414,6 +447,7 @@ export function PipelineEditor({ room, token, agents, pipeline, onSaved, onClose
 
   const errs = useMemo(() => errorsByPath(check.errors), [check.errors]);
   const warns = check.warnings;
+  const warnMap = useMemo(() => errorsByPath(check.warnings), [check.warnings]);
   const cleaned = useMemo(() => cleanSpec(spec), [spec]);
 
   // Validate while typing (debounced); the server's answer is the truth.
@@ -576,7 +610,7 @@ export function PipelineEditor({ room, token, agents, pipeline, onSaved, onClose
             {(spec.nodes || []).map((node, i) => (
               <NodeCard key={`${i}-${node.key}`} node={node} path={`nodes[${i}]`} spec={spec} setSpec={edit}
                 updateNode={updateTop(i)} siblings={topKeys} siblingNodes={spec.nodes || []} groupKey={null} index={i} count={topKeys.length}
-                move={moveTop(i)} errs={errs} />
+                move={moveTop(i)} errs={errs} warnMap={warnMap} />
             ))}
             <div className="flex flex-wrap gap-1.5">
               <SmallButton testId="add-step" onClick={() => edit(s => ({ ...s, nodes: [...(s.nodes || []), newNode(s, NODE_AGENT)] }))}>

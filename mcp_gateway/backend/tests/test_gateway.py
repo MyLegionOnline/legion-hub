@@ -371,6 +371,70 @@ def test_tenant_aware_execute_adds_trusted_meta(monkeypatch):
     }
 
 
+def _capture_execute(monkeypatch, isolation: str) -> dict[str, object]:
+    captured: dict[str, object] = {}
+
+    async def resolve(*args, **kwargs):
+        return {"type": "mcp", "slug": "mcp-telegram", "isolation": isolation,
+                "internal_endpoint": "http://mcp.internal/mcp", "is_active": True}
+
+    async def call(self, tool, arguments, *, meta=None):
+        captured.update(meta=meta)
+        return {"result": {"ok": True}}
+
+    async def no_quota(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(market, "resolve", resolve)
+    monkeypatch.setattr("app.main.McpHttpClient.call", call)
+    monkeypatch.setattr("app.main.verify_call_credits", no_quota)
+    return captured
+
+
+def _execute_with_context(context: dict[str, object], *, account_id: str | None = "acct-1"):
+    headers = {"Authorization": f"Bearer {config.GATEWAY_TOKEN}", "X-Legion-User-Id": "user-1",
+               "X-Legion-Room-Id": "room-1"}
+    if account_id:
+        headers["X-Legion-Account-Id"] = account_id
+    with TestClient(app) as client:
+        return client.post("/v1/execute", headers=headers, json={
+            "installed_item_id": str(uuid4()), "market_slug": "mcp-telegram", "tool": "send_message",
+            "arguments": {"text": "done"}, "context": context,
+        })
+
+
+def test_tenant_aware_meta_carries_the_account_and_the_call_context(monkeypatch):
+    """Telegram notifier stage 4: our Hub's account header and the names from the body."""
+    captured = _capture_execute(monkeypatch, "tenant_aware")
+    response = _execute_with_context({"room_name": "\u0411\u043b\u043e\u0433 · \u0440\u0435\u043c\u043e\u043d\u0442", "pipeline_name": "Nightly report"})
+    assert response.status_code == 200, response.text
+    assert captured["meta"] == {"user_id": "user-1", "room_id": "room-1", "account_id": "acct-1",
+                                "room_name": "\u0411\u043b\u043e\u0433 · \u0440\u0435\u043c\u043e\u043d\u0442", "pipeline_name": "Nightly report"}
+
+
+def test_a_long_or_multiline_name_is_cut_to_one_short_line(monkeypatch):
+    captured = _capture_execute(monkeypatch, "tenant_aware")
+    response = _execute_with_context({"room_name": "Room\n<b>fake</b>\t" + "x" * 300, "pipeline_name": "  \n "},
+                                     account_id=None)
+    assert response.status_code == 200, response.text
+    meta = captured["meta"]
+    assert meta["room_name"].startswith("Room <b>fake</b> x") and len(meta["room_name"]) == 100
+    # Blank names and a missing account header leave their keys out.
+    assert "pipeline_name" not in meta and "account_id" not in meta
+
+
+def test_a_stateless_server_gets_no_meta_and_so_no_names(monkeypatch):
+    captured = _capture_execute(monkeypatch, "stateless")
+    response = _execute_with_context({"room_name": "Blog"})
+    assert response.status_code == 200, response.text
+    assert captured["meta"] is None
+
+
+def test_a_name_that_is_not_text_is_refused(monkeypatch):
+    _capture_execute(monkeypatch, "tenant_aware")
+    assert _execute_with_context({"room_name": {"nested": 1}}).status_code == 422
+
+
 def test_catalog_isolation_cannot_be_downgraded_by_request(monkeypatch):
     async def resolve(*args, **kwargs):
         return {

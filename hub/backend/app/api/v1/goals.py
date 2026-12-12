@@ -14,6 +14,7 @@ from app.models.goal_plan import GoalPlan, GoalPlanStep
 from app.models.room import Room, RoomUserLink
 from app.models.user import User
 from app.schemas.goal import GoalCreate, GoalOut, GoalReviewResolve, GoalUpdate, RequirementsGapResolve
+from app.schemas.task import DivergenceResolveRequest
 
 router = APIRouter()
 
@@ -124,6 +125,12 @@ async def update_goal(
     return goal
 
 
+_CHECKS_FAILED_DETAIL = (
+    "the goal branch merges without a conflict, but the checks fail on the merge result — "
+    "nothing was merged; open the divergence review of the goal branch in the Git panel"
+)
+
+
 @router.post("/{room_id}/goals/{goal_id}/review/resolve", response_model=GoalOut)
 async def resolve_goal_review_endpoint(
     room_id: UUID,
@@ -176,6 +183,9 @@ async def resolve_goal_review_endpoint(
             status_code=409,
             detail=f"CI on the goal branch is {result.get('ci_status')!r} — pass force=true to merge anyway",
         )
+    if result.get("checks_failed"):
+        # internal design notes E6.
+        raise HTTPException(status_code=409, detail=_CHECKS_FAILED_DETAIL)
     if result.get("conflict"):
         from app.core.room_git_flow import room_working_branch
 
@@ -183,8 +193,8 @@ async def resolve_goal_review_endpoint(
         raise HTTPException(
             status_code=409,
             detail=(
-                f"goal branch → {working} did not merge cleanly — resolve the conflict "
-                "manually (GIT_CONFLICT emitted)"
+                f"goal branch → {working} did not merge cleanly — open the divergence "
+                "review of the goal branch in the Git panel"
             ),
         )
     if not result.get("ok"):
@@ -301,16 +311,138 @@ async def merge_goal_branch_endpoint(
     result = await merge_goal_branch_direct(str(room_id), goal, db)
     await db.commit()
 
+    if result.get("checks_failed"):
+        raise HTTPException(status_code=409, detail=_CHECKS_FAILED_DETAIL)
     if result.get("conflict"):
         raise HTTPException(
             status_code=409,
             detail=(
-                f"goal branch → {cfg.working_branch} did not merge cleanly — resolve the "
-                "conflict manually (GIT_CONFLICT emitted)"
+                f"goal branch → {cfg.working_branch} did not merge cleanly — open the "
+                "divergence review of the goal branch in the Git panel"
             ),
         )
     if not result.get("ok"):
         raise HTTPException(status_code=502, detail=f"Goal merge failed: {result.get('error')}")
+
+    await db.refresh(goal)
+    return goal
+
+
+# ── internal design notes E3 — goal → working branch divergence ──
+
+
+@router.get("/{room_id}/goals/{goal_id}/divergence-review")
+async def get_goal_divergence_review(
+    room_id: UUID,
+    goal_id: UUID,
+    db: AsyncSession = Depends(get_session),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """State of the goal's "Divergence review" plus its last analysis, if any."""
+    await _verify_membership(room_id, current_user, db)
+    goal = await _get_goal(goal_id, room_id, db)
+
+    from app.core.goal_divergence import goal_reviews_in_flight, latest_goal_review
+
+    ev = await latest_goal_review(goal_id, db)
+    state = goal.divergence_state
+    if goal_id in goal_reviews_in_flight:
+        state = "reviewing"
+    return {
+        "goal_id": str(goal_id),
+        "divergence_state": state,
+        "branch": goal.branch_name,
+        "rework_task_id": str(goal.divergence_rework_task_id) if goal.divergence_rework_task_id else None,
+        # internal design notes E6 — "checks_failed": the branch
+        # merges, the full checks fail on the result (take_branch skips them).
+        "divergence_kind": goal.divergence_kind or "conflict",
+        "checks_failure": await _checks_failure(goal_id=goal.id, db=db) if goal.divergence_kind == "checks_failed" else None,
+        "analysis": (ev.event_metadata or {}).get("analysis") if ev else None,
+        "report": (ev.event_metadata or {}).get("report") if ev else None,
+        "reviewed_at": ev.timestamp.isoformat() if ev else None,
+    }
+
+
+@router.post("/{room_id}/goals/{goal_id}/divergence-review", status_code=202)
+async def request_goal_divergence_review(
+    room_id: UUID,
+    goal_id: UUID,
+    db: AsyncSession = Depends(get_session),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """Run the ChatMaster analysis of the goal branch → working branch conflict.
+    202 + a background coroutine; the ``DIVERGENCE_REVIEW`` event (``subject:
+    "goal"``) carries the result."""
+    await _verify_membership(room_id, current_user, db)
+    goal = await _get_goal(goal_id, room_id, db)
+
+    from app.core.events import emit_event
+    from app.core.goal_divergence import goal_reviews_in_flight
+
+    if not goal.branch_name:
+        raise HTTPException(status_code=422, detail="The goal has no branch")
+    if goal.divergence_state == "resolved":
+        raise HTTPException(status_code=409, detail="The divergence is already resolved")
+    if goal_id in goal_reviews_in_flight:
+        raise HTTPException(status_code=409, detail="The analysis is already running")
+
+    goal_reviews_in_flight.add(goal_id)
+    await emit_event(
+        room_id=room_id,
+        event_type="DIVERGENCE_REVIEW_STARTED",
+        content=f"ChatMaster is analyzing the divergence of goal branch {goal.branch_name}…",
+        db=db,
+        metadata={"subject": "goal", "goal_id": str(goal.id), "branch": goal.branch_name},
+    )
+    await db.commit()
+
+    async def _bg() -> None:
+        import logging
+
+        try:
+            from sqlalchemy.orm import sessionmaker
+
+            from app.core.goal_divergence import run_goal_divergence_review
+            from app.db.session import engine
+
+            maker = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+            async with maker() as bg_db:
+                await run_goal_divergence_review(room_id, goal_id, bg_db)
+        except Exception:
+            logging.getLogger(__name__).exception("divergence review failed for goal %s", goal_id)
+        finally:
+            goal_reviews_in_flight.discard(goal_id)
+
+    import asyncio
+
+    asyncio.create_task(_bg())
+    return {"status": "reviewing", "goal_id": str(goal_id)}
+
+
+@router.post("/{room_id}/goals/{goal_id}/divergence-resolve", response_model=GoalOut)
+async def resolve_goal_divergence_endpoint(
+    room_id: UUID,
+    goal_id: UUID,
+    body: DivergenceResolveRequest,
+    db: AsyncSession = Depends(get_session),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """Execute the user's choice for the goal: take_branch / rework / delete_branch."""
+    await _verify_membership(room_id, current_user, db)
+    goal = await _get_goal(goal_id, room_id, db)
+
+    from app.core.goal_divergence import DECISIONS, resolve_goal_divergence
+
+    if body.decision not in DECISIONS:
+        raise HTTPException(status_code=422, detail=f"Unknown option: {body.decision}")
+    if not goal.branch_name:
+        raise HTTPException(status_code=422, detail="The goal has no branch")
+    if goal.divergence_state == "resolved":
+        raise HTTPException(status_code=409, detail="The divergence is already resolved")
+
+    result = await resolve_goal_divergence(room_id, goal, db, body.decision, body.note)
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result.get("detail") or "could not complete")
 
     await db.refresh(goal)
     return goal
@@ -460,3 +592,16 @@ async def delete_goal(
         await pd.unlink_archive(room_id, goal_id=goal_id)
     except Exception:  # best-effort — the Goal is already gone
         pass
+
+
+async def _checks_failure(*, db, task_id=None, goal_id=None) -> dict | None:
+    """E6: the failing checks of the latest ``MERGE_CHECKS_FAILED`` event."""
+    from app.core.merge_checks import latest_checks_failure
+
+    ev = await latest_checks_failure(db, task_id=task_id, goal_id=goal_id)
+    if ev is None:
+        return None
+    meta = ev.event_metadata or {}
+    return {k: meta.get(k) for k in ("scope", "failed_checks", "results", "tail", "target")} | {
+        "at": ev.timestamp.isoformat(),
+    }

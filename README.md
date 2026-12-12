@@ -60,6 +60,7 @@ lists exactly what is sent when you do.
 - [docs/INSTALL.md](docs/INSTALL.md) – install, domain and HTTPS, updates, backups
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md) – every setting in `.env` and `legion.toml`
 - [docs/SEARCH.md](docs/SEARCH.md) – three ways to give agents web search
+- [docs/PIPELINES.md](docs/PIPELINES.md) – repeatable task graphs: steps, conditions, runs, triggers
 - [CONTRIBUTING.md](CONTRIBUTING.md) – how to contribute (a CLA applies)
 - [SECURITY.md](SECURITY.md) – how to report a vulnerability
 - [TRADEMARKS.md](TRADEMARKS.md) – forks are welcome; the name and logo are not part of the license

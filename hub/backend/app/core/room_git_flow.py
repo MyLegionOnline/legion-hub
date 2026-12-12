@@ -496,10 +496,27 @@ async def _load_pipeline_run(run_id: "UUID | str", db):
     return await db.get(PipelineRun, run_id if isinstance(run_id, UUID) else UUID(str(run_id)))
 
 
-async def _task_base_branch(room_id: "UUID | str", task, db) -> str:
+async def _local_branch_names(room_id: "UUID | str") -> set[str]:
+    """Local branches of the room's repo; empty when workspaced cannot say."""
+    from app.core import workspaced_client as wsd
+
+    return {b["name"] for b in await wsd.list_workspace_branches(str(room_id), {}) if b.get("name")}
+
+
+async def resolve_task_base(
+    room_id: "UUID | str", task, db, existing_branches: "set[str] | None" = None,
+) -> str:
     """The branch a task branches off / merges back into — its pipeline run's
     branch or its goal branch when it has one, otherwise the room's
-    ``working_branch``."""
+    ``working_branch``.
+
+    internal design notes E1 — a goal branch that no longer
+    exists (deleted by hand, a stale ``goal.branch_name``) is not a base: the
+    task is measured against and merged into ``working_branch``. Its work is
+    already there (the goal was merged) or it goes there now. When
+    ``existing_branches`` is not given it is read from workspaced; an empty
+    answer (workspaced down) keeps the recorded goal branch.
+    """
     target = await _working_branch(room_id, db)
     if getattr(task, "pipeline_run_id", None):
         run = await _load_pipeline_run(task.pipeline_run_id, db)
@@ -508,8 +525,20 @@ async def _task_base_branch(room_id: "UUID | str", task, db) -> str:
     if getattr(task, "goal_id", None):
         goal = await _load_goal(task.goal_id, db)
         if goal is not None and goal.branch_name:
-            target = goal.branch_name
+            if existing_branches is None:
+                existing_branches = await _local_branch_names(room_id)
+            if not existing_branches or goal.branch_name in existing_branches:
+                target = goal.branch_name
+            else:
+                logger.info(
+                    "resolve_task_base: room %s task %s — goal branch %s is gone, base %s",
+                    room_id, getattr(task, "id", None), goal.branch_name, target,
+                )
     return target
+
+
+async def _task_base_branch(room_id: "UUID | str", task, db) -> str:
+    return await resolve_task_base(room_id, task, db)
 
 
 async def ensure_goal_branch(room_id: "UUID | str", goal, db) -> str:
@@ -525,6 +554,11 @@ async def ensure_goal_branch(room_id: "UUID | str", goal, db) -> str:
         return goal.branch_name
 
     base = await _working_branch(room_id, db)
+    status = getattr(getattr(goal, "status", None), "value", getattr(goal, "status", None))
+    if status in ("completed", "cancelled"):
+        # internal design notes E1 — a closed goal whose branch
+        # was deleted does not get a new one: late work lands on working_branch.
+        return base
     name = goal_branch_name(goal.id, getattr(goal, "title", "") or "")
     await wsd.create_workspace_branch(str(room_id), name, base=base)
 
@@ -767,6 +801,13 @@ async def return_head_to_live_work(
         room_id, current, head_before,
     )
     return True
+
+
+def mark_conflict(subject) -> None:
+    """internal design notes E6 — the open divergence is a textual conflict."""
+    from app.core.merge_checks import mark_conflict as _mark
+
+    _mark(subject)
 
 
 @asynccontextmanager
@@ -1024,22 +1065,38 @@ async def commit_working_tree(room_id: "UUID | str", task, db, *, reason: str) -
     )
 
 
-async def merge_task_branch(room_id: "UUID | str", task, db) -> dict[str, Any]:
+async def merge_task_branch(
+    room_id: "UUID | str", task, db, *, run_checks: bool = True,
+) -> dict[str, Any]:
     """Merge the task branch into its base; HEAD goes back to a sibling task
-    that is still running (see ``return_head_to_live_work``)."""
+    that is still running (see ``return_head_to_live_work``).
+
+    A merge into the working branch first runs the room's ``quick`` checks on
+    the merge result (internal design notes E6); a failure
+    merges nothing and comes back as ``conflict`` + ``checks_failed``.
+    ``run_checks=False`` is for a room that opted out of checks per merge
+    (``direct_session_mode = "branch_only"``)."""
     branch = getattr(task, "branch_name", None) or task_branch_name(task.id)
     async with keep_live_head(room_id, db, merged_branch=branch):
-        result = await _merge_task_branch(room_id, task, db)
+        result = await _merge_task_branch(room_id, task, db, run_checks=run_checks)
     if result.get("ok") and getattr(task, "worktree", None):
         # The branch is folded into its base: the task's own tree has done its
         # job. A conflict keeps it — the work continues there.
         from app.core import task_trees
 
         await task_trees.remove_task_tree(room_id, task, db)
+    if result.get("ok"):
+        # internal design notes E2 — the base moved: sibling
+        # divergences may be merged or cleanly mergeable now.
+        from app.core.branch_reconcile import reconcile_after_git_change
+
+        await reconcile_after_git_change(room_id, db)
     return result
 
 
-async def _merge_task_branch(room_id: "UUID | str", task, db) -> dict[str, Any]:
+async def _merge_task_branch(
+    room_id: "UUID | str", task, db, *, run_checks: bool = True,
+) -> dict[str, Any]:
     """Merge the task branch into its base (goal branch or ``working_branch``).
 
     First refreshes the task branch against its base with a plain 3-way merge —
@@ -1101,8 +1158,9 @@ async def _merge_task_branch(room_id: "UUID | str", task, db) -> dict[str, Any]:
         # (emit_event above already committed the GIT_CONFLICT row).
         if getattr(task, "divergence_state", None) not in ("reviewing", "reviewed"):
             task.divergence_state = "detected"
-            db.add(task)
-            await db.flush()
+        mark_conflict(task)
+        db.add(task)
+        await db.flush()
         await _emit_conflict(
             f"Task branch {branch} has diverged from {target} — "
             f"resolve the conflict manually before merging",
@@ -1119,15 +1177,22 @@ async def _merge_task_branch(room_id: "UUID | str", task, db) -> dict[str, Any]:
         )
 
     title = (getattr(task, "title", "") or "").strip()
-    result = await wsd.merge_workspace_branch(
-        str(room_id),
-        branch,
-        message=f"merge: {branch} — {title}" if title else f"merge: {branch}",
+    # internal design notes E6 — into the working branch only
+    # once the room's quick checks pass on the merge result.
+    from app.core.merge_checks import merge_with_checks
+
+    result = await merge_with_checks(
+        room_id, db,
+        branch=branch,
         target=target,
-        theirs=True,
+        message=f"merge: {branch} — {title}" if title else f"merge: {branch}",
+        strategy="theirs",
+        scope="quick",
+        task=task,
+        run_checks=run_checks,
     )
 
-    if result.get("conflict"):
+    if result.get("conflict") and not result.get("checks_failed"):
         await _emit_conflict(
             f"Conflict while merging branch {branch} into {target} — resolve manually"
         )
@@ -1727,6 +1792,7 @@ async def finalize_task_gate1(
             "revertable": bool(task.merge_commit),
             "sender_type": sender_type,
             "origin": getattr(task, "origin", None),
+            "merge_checks": merge_result.get("merge_checks"),
         },
     )
 
@@ -3115,23 +3181,45 @@ async def open_goal_review(room_id: "UUID | str", goal, db, *, run_checks: bool 
 
     ci_status: str | None
     ci_results: list = []
+    checks_on: str | None = None
     if run_checks and cfg.ci_provider != "none":
-        try:
-            check_env, check_secrets = await _resolve_checks_env(room_id, db, "full")
-            run = await wsd.run_workspace_checks(
-                str(room_id), scope="full", ref=goal.branch_name, env=check_env or None
-            )
-            run = _mask_check_run(run, check_secrets)
-            if run.get("ran"):
-                ci_status = "passed" if run.get("passed") else "failed"
-                ci_results = run.get("results", []) or []
-            else:
-                ci_status = "passed"  # no checks declared → green, Gate 1 contract
-        except Exception as exc:
-            logger.warning(
-                "open_goal_review: full checks did not run for goal %s: %s", goal.id, exc
-            )
-            ci_status = None
+        # internal design notes E6 — the full suite runs on
+        # what the merge would give (working branch + goal), in a throwaway tree:
+        # the shared HEAD stays put, and a pass is remembered for these tips so
+        # the approve below does not run it again.
+        from app.core.merge_checks import CONFLICT, FAILED, NOT_DECLARED, PASSED, preview_checks
+
+        outcome = await preview_checks(
+            room_id, db, branch=goal.branch_name, target=cfg.working_branch, scope="full",
+        )
+        if outcome["status"] in (PASSED, FAILED):
+            ci_status = "passed" if outcome["status"] == PASSED else "failed"
+            ci_results = (outcome.get("checks") or {}).get("results", []) or []
+            checks_on = "merge_result"
+        elif outcome["status"] == NOT_DECLARED:
+            ci_status = "passed"  # no checks declared → green, Gate 1 contract
+        else:
+            # A conflict (the approve opens the divergence review) or no preview:
+            # the goal branch alone, as before.
+            if outcome["status"] == CONFLICT:
+                checks_on = "goal_branch"
+            try:
+                check_env, check_secrets = await _resolve_checks_env(room_id, db, "full")
+                run = await wsd.run_workspace_checks(
+                    str(room_id), scope="full", ref=goal.branch_name, env=check_env or None
+                )
+                run = _mask_check_run(run, check_secrets)
+                if run.get("ran"):
+                    ci_status = "passed" if run.get("passed") else "failed"
+                    ci_results = run.get("results", []) or []
+                    checks_on = "goal_branch"
+                else:
+                    ci_status = "passed"
+            except Exception as exc:
+                logger.warning(
+                    "open_goal_review: full checks did not run for goal %s: %s", goal.id, exc
+                )
+                ci_status = None
     else:
         ci_status = "passed"
 
@@ -3187,6 +3275,9 @@ async def open_goal_review(room_id: "UUID | str", goal, db, *, run_checks: bool 
             "task_titles": titles,
             "ci_status": ci_status,
             "ci_results": ci_results,
+            # E6: "merge_result" — the checks ran on working branch + goal;
+            # "goal_branch" — on the goal branch alone; None — none declared.
+            "checks_on": checks_on,
             "can_publish": can_publish,
             **({"requirements_coverage": coverage_matrix} if coverage_matrix else {}),
         },
@@ -3272,51 +3363,100 @@ async def resolve_goal_review(
                 "uncovered_must": uncovered_must,
             }
 
-    return await _promote_goal_branch_to_dev(room_id, goal, db, rid=rid, log_prefix="resolve_goal_review")
+    return await _promote_goal_branch_to_dev(
+        room_id, goal, db, rid=rid, log_prefix="resolve_goal_review", force=force,
+    )
 
 
 async def _promote_goal_branch_to_dev(
-    room_id: "UUID | str", goal, db, *, rid: UUID, log_prefix: str
+    room_id: "UUID | str", goal, db, *, rid: UUID, log_prefix: str, force: bool = False,
 ) -> dict[str, Any]:
     """Clean ``merge --no-ff goal/<id> → working_branch`` + stamp task merges +
     ``GOAL_PROMOTED_TO_DEV`` + finalize the goal. Shared by
     ``resolve_goal_review`` (open gate) and ``merge_goal_branch_direct``
-    (terminal goal whose gate never opened). A conflict emits ``GIT_CONFLICT``
-    and leaves ``working_branch`` untouched.
+    (terminal goal whose gate never opened). A conflict leaves
+    ``working_branch`` untouched, parks the goal with
+    ``divergence_state="detected"`` (internal design notes E3:
+    the "Divergence review" button on the goal) and still emits ``GIT_CONFLICT``.
+
+    E6: the merge happens only once the room's ``full`` checks pass on the
+    merge result; a failure parks the goal the same way with
+    ``divergence_kind="checks_failed"`` (``MERGE_CHECKS_FAILED`` instead of
+    ``GIT_CONFLICT``). ``force`` skips those checks and records it.
     """
-    from app.core import workspaced_client as wsd
     from app.core.events import emit_event
+    from app.core.merge_checks import merge_with_checks
 
     room = await _load_room(room_id, db)
     cfg = get_flow_config(room)
 
     async with keep_live_head(room_id, db, merged_branch=goal.branch_name):
-        merge = await wsd.merge_workspace_branch(
-            str(room_id),
-            goal.branch_name,
+        merge = await merge_with_checks(
+            room_id, db,
+            branch=goal.branch_name,
             target=cfg.working_branch,
-            theirs=False,
             message=f"merge goal: {goal.branch_name} → {cfg.working_branch} — {goal.title}",
+            strategy=None,
+            scope="full",
+            goal=goal,
+            force=force,
+            working_branch=cfg.working_branch,
+            ci_provider=getattr(cfg, "ci_provider", None),
         )
 
+    if merge.get("checks_failed"):
+        return {"ok": False, "conflict": True, "checks_failed": True,
+                "merge_checks": merge.get("merge_checks"), "error": merge.get("stderr")}
+
     if merge.get("conflict"):
+        # A review already under way keeps its state; anything else starts over.
+        if getattr(goal, "divergence_state", None) not in ("reviewing", "reviewed"):
+            goal.divergence_state = "detected"
+        mark_conflict(goal)
+        db.add(goal)
+        await db.flush()
         await emit_event(
             room_id=rid,
             event_type="GIT_CONFLICT",
             content=(
                 f"Conflict while merging goal '{goal.title}' ({goal.branch_name}) "
-                f"into {cfg.working_branch} — resolve manually"
+                f"into {cfg.working_branch} — open the divergence review of the goal branch "
+                "in the Git panel"
             ),
             db=db,
-            metadata={"goal_id": str(goal.id), "branch": goal.branch_name, "target": cfg.working_branch},
+            metadata={
+                "goal_id": str(goal.id), "branch": goal.branch_name, "target": cfg.working_branch,
+                "divergence_state": goal.divergence_state,
+                "conflict_detail": (merge.get("stderr") or "")[:2000],
+            },
         )
         return {"ok": False, "conflict": True}
 
     if not merge.get("ok"):
         return {"ok": False, "error": merge.get("stderr") or "merge failed"}
 
-    sha = merge.get("sha")
+    return await finish_goal_promotion(
+        room_id, goal, db, rid=rid, sha=merge.get("sha"),
+        working_branch=cfg.working_branch, log_prefix=log_prefix,
+        merge_checks=merge.get("merge_checks"),
+    )
+
+
+async def finish_goal_promotion(
+    room_id: "UUID | str", goal, db, *, rid: UUID, sha: str | None,
+    working_branch: str, log_prefix: str, via: str | None = None, reconcile: bool = True,
+    merge_checks: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The goal's work is in ``working_branch`` (at ``sha``): approve the gate,
+    stamp the task merges, emit ``GOAL_PROMOTED_TO_DEV``, finalize the goal and
+    re-read the room's divergences. Shared by the clean merge above, the
+    ``take_branch`` goal divergence resolution and the reconciliation that finds
+    the goal branch merged (or its rework landed) by another path."""
+    from app.core.events import emit_event
+
     goal.review_state = GOAL_REVIEW_APPROVED
+    if getattr(goal, "divergence_state", None) in ("detected", "reviewing", "reviewed"):
+        goal.divergence_state = "resolved"
     db.add(goal)
     await db.flush()
     await _stamp_goal_task_merges(goal.id, sha, db)
@@ -3324,9 +3464,14 @@ async def _promote_goal_branch_to_dev(
     await emit_event(
         room_id=rid,
         event_type="GOAL_PROMOTED_TO_DEV",
-        content=f"Goal '{goal.title}' merged into {cfg.working_branch} ({goal.branch_name})",
+        content=f"Goal '{goal.title}' merged into {working_branch} ({goal.branch_name or 'goal branch'})",
         db=db,
-        metadata={"goal_id": str(goal.id), "branch": goal.branch_name, "merge_commit": sha},
+        metadata={
+            "goal_id": str(goal.id), "branch": goal.branch_name, "merge_commit": sha,
+            **({"via": via} if via else {}),
+            # E6 / R5: the card says "checks not declared" for a room without them.
+            **({"merge_checks": merge_checks} if merge_checks else {}),
+        },
     )
 
     from app.core.goal_progress import finalize_goal_completion
@@ -3335,9 +3480,15 @@ async def _promote_goal_branch_to_dev(
 
     logger.info(
         "%s: room %s goal %s approved → %s (%s)",
-        log_prefix, room_id, goal.id, cfg.working_branch, sha,
+        log_prefix, room_id, goal.id, working_branch, sha,
     )
-    return {"ok": True, "state": GOAL_REVIEW_APPROVED, "merge_commit": sha}
+    # internal design notes E2 — working_branch moved. The
+    # reconciliation itself passes ``reconcile=False`` (it holds the room lock).
+    if reconcile:
+        from app.core.branch_reconcile import reconcile_after_git_change
+
+        await reconcile_after_git_change(room_id, db)
+    return {"ok": True, "state": GOAL_REVIEW_APPROVED, "merge_commit": sha, "merge_checks": merge_checks}
 
 
 async def merge_goal_branch_direct(room_id: "UUID | str", goal, db) -> dict[str, Any]:

@@ -32,6 +32,7 @@ class Market:
         self.accepted: set[str] = set()
         self.asked: list[dict[str, Any]] = []
         self.down = False
+        self.refusal: dict[str, Any] = REFUSAL
 
     # Patched onto httpx.AsyncClient as a bound method of this fake: the client is not passed.
     async def post(self, url, json=None, headers=None):  # noqa: A002 - httpx's own name
@@ -42,7 +43,7 @@ class Market:
             raise httpx.ConnectError("market down")
         if json["account_id"] in self.accepted:
             return httpx.Response(200, json={"allowed": True})
-        return httpx.Response(403, json={"detail": REFUSAL})
+        return httpx.Response(403, json={"detail": self.refusal})
 
 
 @pytest.fixture()
@@ -129,4 +130,49 @@ def test_a_key_paid_call_carries_the_wallets_refusal(fake_market, upstream, monk
     with TestClient(app) as client:
         refused = _execute(client)
     assert refused.status_code == 403 and refused.json()["detail"] == REFUSAL
+    assert seen == [] and "settle" not in fake_market.paths()
+
+
+LINK_REFUSAL = {"code": "telegram_link_required", "link": "telegram",
+                "message": "Link a Telegram chat to the Legion account at "
+                "https://market.example/server-terms/telegram before this server can be used",
+                "url": "https://market.example/server-terms/telegram"}
+
+
+def test_a_server_that_needs_a_telegram_link_is_asked_about_without_terms(checks, upstream):  # noqa: F811
+    fake, terms = checks
+    seen, _ = upstream
+    terms.update(server_terms=None, requires_link="telegram")
+    fake.refusal = LINK_REFUSAL
+    with TestClient(app) as client:
+        refused = _service_call(client)
+        assert refused.status_code == 403 and refused.json()["detail"] == LINK_REFUSAL
+        assert seen == []
+        fake.accepted.add("acct-1")  # terms accepted and the chat linked
+        assert _service_call(client).status_code == 200
+    assert len(fake.asked) == 2
+
+
+def test_an_unknown_refusal_is_not_passed_up(checks, upstream):  # noqa: F811
+    fake, _ = checks
+    fake.refusal = {"code": "something_else", "message": "no"}
+    with TestClient(app) as client:
+        response = _service_call(client)
+    assert response.status_code == 503 and response.json()["detail"]["code"] == "server_terms_unavailable"
+
+
+def test_a_key_paid_call_carries_the_wallets_link_refusal(fake_market, upstream, monkeypatch):  # noqa: F811
+    seen, _ = upstream
+    original = fake_market.post
+
+    async def post(path, payload):
+        if path == "reserve":
+            fake_market.calls.append((path, payload))
+            return httpx.Response(403, json={"detail": LINK_REFUSAL})
+        return await original(path, payload)
+
+    monkeypatch.setattr("app.account_keys._market_post", post)
+    with TestClient(app) as client:
+        refused = _execute(client)
+    assert refused.status_code == 403 and refused.json()["detail"] == LINK_REFUSAL
     assert seen == [] and "settle" not in fake_market.paths()

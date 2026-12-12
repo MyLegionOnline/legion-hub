@@ -722,6 +722,34 @@ _KIND_HEADERS: dict[str, str] = {
 # ---------------------------------------------------------------------------
 
 
+# internal design notes E3 — a branch conflict has its own
+# Legion flow; a home-made "resolve the conflict" task cannot fix it.
+_CM_BRANCH_CONFLICTS = (
+    "\n\nBRANCH CONFLICTS: when a GIT_CONFLICT event or a diverged task/goal branch shows up "
+    "(e.g. a goal branch does not merge into the working branch), do NOT create a task to "
+    "resolve the merge conflict yourself. A task attached to the goal works off the goal "
+    "branch and cannot resolve a conflict with the working branch. Tell the user to open "
+    "\"Divergence review\" on that branch in the Git panel: ChatMaster analyses the conflict there "
+    "and the user picks take the branch / rework as a task / delete the branch — the rework "
+    "option creates the right merge task itself."
+)
+# internal design notes E4 — cleanup and merge are Legion actions.
+_CM_BRANCH_ACTIONS = (
+    "\n\nBRANCH CLEANUP AND MERGES: when the user asks to merge branches, clean up or delete "
+    "branches, or asks what is going on with the branches, do NOT create a task for an agent "
+    "to do it with git. Load the git tools (load_tools: git_branches_status, git_cleanup_merged, "
+    "git_merge_branch, git_repair_branches): git_branches_status shows the tree the user "
+    "sees; git_cleanup_merged deletes branches whose work is already merged (dry run first, then apply — the user "
+    "approves on a card); git_merge_branch merges one branch through Legion's own review path "
+    "(the user approves on a card). A diverged branch goes to the Divergence review instead. "
+    "When the Git panel looks wrong (branches without a base, a 'diverged' mark on work that is "
+    "already merged, branches of a deleted goal), call git_repair_branches first: it fixes stale "
+    "records and reports what is left."
+)
+for _kind in ("user_cm_p1", "user_cm_p2"):
+    _KIND_HEADERS[_kind] += _CM_BRANCH_CONFLICTS + _CM_BRANCH_ACTIONS
+
+
 async def build_memory_layer(session: Session, db: AsyncSession) -> dict[str, Any]:
     """Return the memory-layer dict for *session* (§3.5 presence/absence matrix).
 

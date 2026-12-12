@@ -2,7 +2,7 @@
 name: skill-pipeline-builder
 display_name: Pipeline builder
 description: Pipelines are this room's saved, repeatable task graphs. Load this before you list, build, change, run or schedule one (cron or webhook); the pipeline_* tools come through load_tools.
-version: 1.0.4
+version: 1.0.5
 ---
 
 # Building and running pipelines
@@ -138,6 +138,54 @@ approval skips everything after it.
 predecessors, `"join": "all"` (default) runs only if all succeeded — if one
 failed, this step is skipped and the run ends **partial**. `"join":
 "any_success"` runs if at least one succeeded.
+
+### Conditions (`when`)
+
+A step with `"when"` runs only if its condition holds; otherwise it is
+**not taken**: no task, no cost, and the run still ends **succeeded**. There
+is no `else`: **two branches are two steps with opposite conditions.**
+
+```json
+{"key": "repair", "type": "agent", "role": "ops", "depends_on": ["check"],
+ "when": "not nodes.check.output.ok", "prompt": "..."}
+```
+
+The condition is one reference, written **without `{{ }}`**, optionally
+compared with one JSON value:
+
+| Condition | Holds when |
+|---|---|
+| `nodes.check.output.ok` | the value is truthy: not `false`, `null`, `0`, `""`, `[]`, `{}` |
+| `not nodes.check.output.ok` | the value is falsy (a missing field is `null`) |
+| `nodes.check.output.status == "down"` | equals the value; text in double quotes |
+| `nodes.check.output.status != "ok"` | differs from it |
+| `input.notify == true`, `nodes.scan.output.errors == 0` | `true`, `false`, `null` and numbers without quotes |
+| `count(nodes.article) == 0` | a group made no copies |
+| `item.urgent` | inside a group: this copy's element; a sibling is `nodes.write.output…` of the same copy |
+
+No `and` / `or`, no `<` / `>`. Need more? Let the upstream step compute the
+decision and put it in its output (`"needs_repair": {"type": "boolean"}`),
+then test that field. A step named in `when` becomes a dependency by itself.
+The field must exist in that step's `output_schema`; compare a boolean with
+`true`/`false`, never `"true"`. Use `enum` for statuses you compare with.
+
+The step waits until the step its condition reads has finished. If that step
+failed or was skipped, the conditional step is skipped too (the run ends
+partial).
+
+**A step that is not taken is transparent:** steps after it still run, as
+if it were not there. So:
+
+- A step that must happen *only* on one branch needs the same `when` as the
+  branch (a "report the repair" step after `repair` repeats
+  `"when": "not nodes.check.output.ok"`).
+- To bring branches back together, depend on both: `join: "all"` or
+  `"any_success"` both work, since the branch not taken is ignored.
+- A prompt that quotes a step with `when` gets `null` if it was not taken
+  (the validator warns). Say in the prompt what to do then, or quote only
+  steps that always run.
+
+Prefer `when` to a group over a list of zero or one item.
 
 ### References in prompts
 
@@ -301,6 +349,41 @@ go without one. Ask them.
      "output_schema": {"type": "object", "required": ["deployed", "urls"],
        "properties": {"deployed": {"type": "boolean"},
                       "urls": {"type": "array", "items": {"type": "string"}}}},
+     "retries": 1}
+  ]
+}
+```
+
+### Server check → notify or repair
+
+Two branches after one check: exactly one of `notify` and `repair` runs.
+
+```json
+{
+  "input_schema": {"type": "object", "properties": {
+    "host": {"type": "string", "description": "server to check"}},
+    "required": ["host"]},
+  "roles": {"ops": {"description": "Checks and fixes servers"}},
+  "settings": {"final_review": false, "run_timeout_min": 120},
+  "nodes": [
+    {"key": "check", "type": "agent", "role": "ops", "title": "Check the server",
+     "prompt": "Check the health of {{input.host}}: services up, disk and memory below 90%, the site answers. Do not change anything. Set ok to true only if every check passed; list each failed check in problems.",
+     "output_schema": {"type": "object", "required": ["ok", "problems"],
+       "properties": {"ok": {"type": "boolean"},
+                      "problems": {"type": "array", "maxItems": 20, "items": {"type": "string"}}}},
+     "timeout_min": 20},
+    {"key": "notify", "type": "agent", "role": "ops", "depends_on": ["check"],
+     "when": "nodes.check.output.ok", "title": "Report that all is well",
+     "prompt": "Send a short Telegram notification that {{input.host}} passed its health check.",
+     "output_schema": {"type": "object", "required": ["sent"],
+       "properties": {"sent": {"type": "boolean"}}},
+     "timeout_min": 10},
+    {"key": "repair", "type": "agent", "role": "ops", "depends_on": ["check"],
+     "when": "not nodes.check.output.ok", "title": "Diagnose and fix",
+     "prompt": "The health check of {{input.host}} failed: {{nodes.check.output.problems}}. Find the cause of each problem and fix it if the fix is safe (restart a service, free disk space); do not delete data or change the configuration without saying why in the output. Then send a Telegram notification with what was wrong and what you did.",
+     "output_schema": {"type": "object", "required": ["fixed", "left"],
+       "properties": {"fixed": {"type": "array", "items": {"type": "string"}},
+                      "left": {"type": "array", "items": {"type": "string"}}}},
      "retries": 1}
   ]
 }

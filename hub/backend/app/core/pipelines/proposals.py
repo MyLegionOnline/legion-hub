@@ -8,8 +8,9 @@ the room chat. The person reviews it, binds the roles and presses "Save"
 
 The card's metadata is the proposal: ``name``, ``description``, the normalized
 ``spec``, the suggested role → agent binding, ``pipeline_id`` + ``base_version``
-when it changes an existing template, and ``status`` (``pending`` → ``saved`` /
-``dismissed``).
+when it changes an existing template, ``conditions`` (the nodes with a
+``when``, so the card can show which steps run only on a branch) and ``status``
+(``pending`` → ``saved`` / ``dismissed``).
 """
 
 from __future__ import annotations
@@ -49,6 +50,27 @@ class ProposalResult:
     @property
     def ok(self) -> bool:
         return not self.errors
+
+
+def node_conditions(spec: Any) -> list[dict[str, str]]:
+    """Nodes with a ``when`` in spec order: ``{"node": "repair", "when": "..."}``.
+
+    A group child is named ``group.child``. Used by the proposal card and the
+    ChatMaster tools (internal design notes E2).
+    """
+    out: list[dict[str, str]] = []
+    nodes = (spec or {}).get("nodes") if isinstance(spec, dict) else None
+    for node in nodes if isinstance(nodes, list) else []:
+        if not isinstance(node, dict):
+            continue
+        key = str(node.get("key") or "")
+        if isinstance(node.get("when"), str) and node["when"].strip():
+            out.append({"node": key, "when": node["when"].strip()})
+        children = node.get("nodes") if node.get("type") == "group" else None
+        for child in children if isinstance(children, list) else []:
+            if isinstance(child, dict) and isinstance(child.get("when"), str) and child["when"].strip():
+                out.append({"node": f"{key}.{child.get('key') or ''}", "when": child["when"].strip()})
+    return out
 
 
 async def room_agents(room_id: UUID, db: AsyncSession) -> list[tuple[UUID, str]]:
@@ -189,6 +211,7 @@ async def propose(
         "description": str(description or "").strip(),
         "spec": normalized,
         "roles": bound,
+        "conditions": node_conditions(normalized),
         "warnings": out.warnings,
         "pipeline_id": str(pdef.id) if pdef else None,
         "base_version": pdef.current_version if pdef else None,
@@ -210,5 +233,5 @@ async def propose(
 __all__ = [
     "PIPELINE_PROPOSED", "PROPOSAL_PENDING", "PROPOSAL_SAVED", "PROPOSAL_DISMISSED",
     "MAX_PROPOSAL_SPEC_BYTES", "ProposalResult", "room_agents", "resolve_agent",
-    "find_pipeline", "propose",
+    "find_pipeline", "node_conditions", "propose",
 ]

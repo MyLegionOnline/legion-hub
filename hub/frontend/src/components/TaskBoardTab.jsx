@@ -37,6 +37,12 @@ const STATE_META = {
   continued:        { label: 'Continued',       color: '#38bdf8',            icon: <ChevronRight size={10} /> },
 };
 
+// A pipeline step whose `when` was false: closed COMPLETED with no work done.
+const NOT_TAKEN_META = { label: 'Not taken', color: 'var(--text-muted)', icon: <SkipForward size={10} /> };
+const taskMeta = (task) => (task.state === 'completed' && task.stop_reason === 'not_taken'
+  ? NOT_TAKEN_META
+  : STATE_META[task.state] || STATE_META.draft);
+
 // Ordered list of all states as they appear in the flow
 const BOARD_STATES = [
   'draft', 'waiting_approval', 'approved', 'assigned',
@@ -83,7 +89,7 @@ function TaskCard({ task, roomId, token, agents, onRefresh, onShowDiff, liveStat
     agents.some(a => a.id === task.assigned_agent_id) ? task.assigned_agent_id : '',
   );
   const [requirementDecisions, setRequirementDecisions] = useState({});
-  const meta = STATE_META[task.state] || STATE_META.draft;
+  const meta = taskMeta(task);
   const runtimeStatus = task.runtime_status || 'queued';
   const transitions = withManualComplete(
     filterStartTransitions(boardTransitionsFor(task), runtimeStatus),
@@ -138,9 +144,16 @@ function TaskCard({ task, roomId, token, agents, onRefresh, onShowDiff, liveStat
         className="w-full flex items-start gap-2 px-2.5 py-2 text-left"
         onClick={() => setExpanded(v => !v)}
       >
-        <span style={{ color: meta.color, flexShrink: 0, marginTop: 1 }}>{meta.icon}</span>
+        <span style={{ color: meta.color, flexShrink: 0, marginTop: 1 }} title={meta.label}>{meta.icon}</span>
         <span className="flex-1 text-[11px] font-medium leading-snug" style={{ color: 'var(--text-primary)' }}>
           {task.title}
+          {meta === NOT_TAKEN_META && (
+            <span className="ml-1.5 text-[9px] font-normal px-1 py-0.5 rounded" data-testid="task-not-taken"
+              style={{ color: 'var(--text-muted)', border: '1px solid var(--border)' }}
+              title="Pipeline step skipped: its when condition was false">
+              not taken
+            </span>
+          )}
           {task.continuation_of_task_id && (
             <span className="block text-[9px] font-normal mt-0.5" style={{ color: '#38bdf8' }}>
               Continuation of task {String(task.continuation_of_task_id).slice(0, 8)}

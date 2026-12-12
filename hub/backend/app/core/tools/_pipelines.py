@@ -129,6 +129,17 @@ async def _trigger_summary(def_id: UUID, ctx: ToolContext) -> str:
     return ", ".join(parts)
 
 
+def _condition_lines(spec: Any) -> list[str]:
+    """Which steps run only when their ``when`` holds (empty without any)."""
+    from app.core.pipelines.proposals import node_conditions
+
+    conditions = node_conditions(spec)
+    if not conditions:
+        return []
+    return ["Conditional steps (not taken when false):",
+            *(f"  {c['node']} runs only when {c['when']}" for c in conditions)]
+
+
 def _when(value: Any) -> str:
     return f"{value:%Y-%m-%d %H:%M} UTC" if value else "never"
 
@@ -259,6 +270,7 @@ class PipelineGetTool(_PipelineTool):
             lines.append(f"Description: {pdef.description}")
         lines.append("Roles:")
         lines.extend(await _role_lines(pdef.id, ctx) or ["  (none)"])
+        lines.extend(_condition_lines(spec))
         warnings = validate_spec(spec).warnings
         if warnings:
             lines.append("Validator warnings:")
@@ -305,6 +317,8 @@ class PipelineGetTool(_PipelineTool):
         for row in report.get("nodes") or []:
             label = row.get("key") + (f" #{row['item'] + 1}" if row.get("item") is not None else "")
             text = f"- {label}: {row.get('status')}"
+            if row.get("status") == "not_taken" and not row.get("reason"):
+                text += " (its when condition was false; nothing ran)"
             if row.get("reason"):
                 text += f" ({row['reason']})"
             if row.get("task_id"):
@@ -319,7 +333,7 @@ class PipelineValidateTool(_PipelineTool):
     name = "pipeline_validate"
     description = (
         "Check a pipeline spec with the validator the UI uses and list errors and warnings "
-        "by path; saves nothing."
+        "by path (including each step's 'when' condition); saves nothing."
     )
     input_schema: dict[str, Any] = {
         "type": "object",
@@ -342,7 +356,7 @@ class PipelineValidateTool(_PipelineTool):
             roles = sorted((result.spec or {}).get("roles") or {})
             if roles:
                 head += " Roles to bind: " + ", ".join(roles) + "."
-            return "\n".join([head, *_issues([], result.warnings)])
+            return "\n".join([head, *_condition_lines(result.spec), *_issues([], result.warnings)])
         return "\n".join(["Error: the spec is not valid. Fix every error and validate again.",
                           *_issues(result.errors, result.warnings)])
 
@@ -350,7 +364,8 @@ class PipelineValidateTool(_PipelineTool):
 class PipelineProposeTool(_PipelineTool):
     name = "pipeline_propose"
     description = (
-        "Show the person a 'Save pipeline' card with the spec; they bind roles and save it. "
+        "Show the person a 'Save pipeline' card with the spec (steps with a 'when' condition "
+        "are marked as conditional); they bind roles and save it. "
         "Pass pipeline=<id or name> to propose a new version of an existing pipeline. "
         "You cannot save a pipeline yourself."
     )
@@ -404,6 +419,7 @@ class PipelineProposeTool(_PipelineTool):
         ]
         if roles:
             lines.append(f"Suggested roles: {roles}.")
+        lines.extend(_condition_lines(md.get("spec")))
         lines.extend(_issues([], result.warnings))
         return "\n".join(lines)
 

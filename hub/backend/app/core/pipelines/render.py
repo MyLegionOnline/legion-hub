@@ -47,10 +47,12 @@ class RenderContext:
     item_index: Optional[int] = None
     in_group: bool = False
     # key → output of that node (same copy for a sibling inside a group);
-    # raises KeyError when the node produced nothing (failed / skipped).
+    # None when the node produced nothing (failed / skipped).
     node_output: Callable[[str], Any] = lambda key: None
     # group key → [{"item_index": i, "output": ...}, ...] of its copies
     group_outputs: Callable[[str], list] = lambda key: []
+    # key → True when the node's ``when`` was false (same copy for a sibling)
+    not_taken: Callable[[str], bool] = lambda key: False
 
 
 def _dig(value: Any, path: tuple[str, ...]) -> Any:
@@ -62,7 +64,17 @@ def _dig(value: Any, path: tuple[str, ...]) -> Any:
     return value
 
 
+_NODE_KINDS = ("node", "group", "projection", "count")
+
+
+def _not_taken(ref: Ref, ctx: RenderContext) -> bool:
+    return ref.kind in _NODE_KINDS and ctx.not_taken(ref.key or "")
+
+
 def resolve_value(ref: Ref, ctx: RenderContext) -> Any:
+    """A reference's value; a node that was not taken reads as null (count 0)."""
+    if _not_taken(ref, ctx):
+        return 0 if ref.kind == "count" else None
     if ref.kind == "input":
         return _dig(ctx.run_input, ref.path)
     if ref.kind == "item":
@@ -84,8 +96,10 @@ def _fence(text: str) -> str:
     return "`" * max(3, longest + 1)
 
 
-def format_value(value: Any) -> str:
-    if value is None:
+def format_value(value: Any, *, not_taken: Optional[str] = None) -> str:
+    if value is None and not_taken:
+        body, lang = f"null  (node {not_taken} was not taken: its when condition was false)", ""
+    elif value is None:
         body, lang = "null  (not available: the source produced no value)", ""
     elif isinstance(value, str):
         body, lang = value, "text"
@@ -104,6 +118,7 @@ def render_prompt(prompt: str, ctx: RenderContext, *, token_limit: int) -> str:
 
     names: list[str] = []
     values: dict[str, Any] = {}
+    skipped: dict[str, str] = {}  # expr → key of a node that was not taken
 
     def sub(m: re.Match) -> str:
         expr = m.group(1).strip()
@@ -114,6 +129,8 @@ def render_prompt(prompt: str, ctx: RenderContext, *, token_limit: int) -> str:
         if expr not in values:
             names.append(expr)
             values[expr] = resolve_value(ref, ctx)
+            if _not_taken(ref, ctx):
+                skipped[expr] = ref.key or ""
         return f"[{expr}]"
 
     instructions = REF_RE.sub(sub, prompt or "").strip()
@@ -121,7 +138,7 @@ def render_prompt(prompt: str, ctx: RenderContext, *, token_limit: int) -> str:
         return instructions
     parts = [INPUTS_HEADING, INPUTS_PREAMBLE]
     for name in names:
-        parts.append(f"### {name}\n{format_value(values[name])}")
+        parts.append(f"### {name}\n{format_value(values[name], not_taken=skipped.get(name))}")
     block = "\n\n".join(parts)
     tokens = estimate_tokens(block)
     if tokens > token_limit:

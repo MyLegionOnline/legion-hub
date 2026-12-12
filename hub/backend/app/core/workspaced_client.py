@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Literal, Optional
@@ -49,27 +50,41 @@ def _raise_if_busy(r: httpx.Response) -> None:
         )
 
 
-class WorkspaceMainProtectedError(httpx.HTTPStatusError):
-    """``workspaced`` refused to commit a file write because HEAD is ``main``.
+class WorkspaceBranchProtectedError(httpx.HTTPStatusError):
+    """``workspaced`` refused to commit a file write on a protected branch.
 
     internal design notes §0.1: agents and auto commits never write
     to ``main``; ``workspaced`` answers 409 for that.  It happens when an agent
-    runs ``git checkout main`` in bash and then edits a file.  A subclass of
-    ``HTTPStatusError`` so callers that map statuses keep working.
+    runs ``git checkout main`` in bash and then edits a file.
+    internal design notes E5: in a task the room's working
+    branch is protected the same way (``protected_branches``).  ``branch`` is
+    the branch HEAD was on.  A subclass of ``HTTPStatusError`` so callers that
+    map statuses keep working.
     """
+
+    branch: str = "main"
+
+
+# The old name: ``main`` was the only protected branch before E5.
+WorkspaceMainProtectedError = WorkspaceBranchProtectedError
+
+_PROTECTED_BRANCH_RE = re.compile(r"refusing to commit on `([^`]+)`")
 
 
 def _raise_if_main_protected(r: httpx.Response) -> None:
-    """Turn the file endpoints' 409 (protected ``main``) into a typed error."""
+    """Turn the file endpoints' 409 (protected branch) into a typed error."""
     if r.status_code != 409:
         return
     try:
         detail = str(r.json().get("detail") or "")
     except (ValueError, AttributeError):
         detail = r.text
-    raise WorkspaceMainProtectedError(
+    exc = WorkspaceBranchProtectedError(
         detail or "commits to main are not allowed", request=r.request, response=r
     )
+    match = _PROTECTED_BRANCH_RE.search(detail or "")
+    exc.branch = match.group(1) if match else "main"
+    raise exc
 
 
 @dataclass
@@ -492,11 +507,14 @@ async def write_workspace_file(
     *,
     commit_only_path: bool = False,
     tree: Optional[str] = None,
+    protected_branches: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     path = normalize_workspace_path(path)
     body: dict[str, Any] = {"content": content}
     if tree:
         body["tree"] = tree
+    if protected_branches:
+        body["protected_branches"] = list(protected_branches)
     if commit_message:
         body["commit_message"] = commit_message
     if commit_only_path:
@@ -1000,6 +1018,96 @@ async def git_discard_branch_workspace(
         return r.json()
 
 
+async def git_discard_branches_workspace(
+    room_id: str,
+    names: list[str],
+    *,
+    only_if_ancestor_of: Optional[str] = None,
+    working_branch: Optional[str] = None,
+) -> dict[str, Any]:
+    """internal design notes E1 (R1) — discard several branches
+    under one lock, each tag-backed. With ``only_if_ancestor_of`` a name other
+    than that branch goes only when its tip is already in it.
+
+    ``{ok, deleted: [...], kept: [...], backup_refs: {name: ref}, busy, stderr}``."""
+    body: dict[str, Any] = {"names": list(names)}
+    if only_if_ancestor_of:
+        body["only_if_ancestor_of"] = only_if_ancestor_of
+    if working_branch:
+        body["working_branch"] = working_branch
+    async with _client() as c:
+        r = await c.post(f"/workspaces/{room_id}/git/discard-branches", json=body)
+        _raise_if_busy(r)
+        r.raise_for_status()
+        return r.json()
+
+
+async def git_merged_branches_workspace(
+    room_id: str, bases: dict[str, str], *, working_branch: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """internal design notes E4 — every local branch with
+    ``merged_into`` (its base or the working branch, None when not merged) and
+    ``worktree``. None when workspaced is unreachable or the route is missing."""
+    body: dict[str, Any] = {"bases": dict(bases)}
+    if working_branch:
+        body["working_branch"] = working_branch
+    try:
+        async with _client() as c:
+            r = await c.post(f"/workspaces/{room_id}/git/merged-branches", json=body)
+            r.raise_for_status()
+            return r.json()
+    except Exception:
+        return None
+
+
+async def git_discard_merged_workspace(
+    room_id: str, targets: dict[str, Optional[str]], *, working_branch: Optional[str] = None,
+) -> dict[str, Any]:
+    """internal design notes E4 — delete the branches of
+    ``targets`` (name → base) that are still merged, each tag-backed.
+
+    ``{ok, deleted, kept: [{name, reason}], backup_refs, stderr}``; busy →
+    ``WorkspaceGitBusyError``."""
+    body: dict[str, Any] = {"targets": dict(targets)}
+    if working_branch:
+        body["working_branch"] = working_branch
+    async with _client() as c:
+        r = await c.post(f"/workspaces/{room_id}/git/discard-merged", json=body)
+        _raise_if_busy(r)
+        r.raise_for_status()
+        return r.json()
+
+
+async def git_guard_refs_snapshot(
+    room_id: str, task_branch: str, *, working_branch: Optional[str] = None,
+) -> dict[str, Any]:
+    """internal design notes E5 — snapshot of the refs a
+    task's agent must not move: ``{ok, token, refs, task_branch, working_branch}``
+    (``ok: False, busy: True`` when the room lock is held)."""
+    body: dict[str, Any] = {"task_branch": task_branch}
+    if working_branch:
+        body["working_branch"] = working_branch
+    async with _client() as c:
+        r = await c.post(f"/workspaces/{room_id}/git/guard-refs/snapshot", json=body)
+        r.raise_for_status()
+        return r.json()
+
+
+async def git_guard_refs_restore(
+    room_id: str, snapshot: dict[str, Any], *, task_branch: str, tree: Optional[str] = None,
+) -> dict[str, Any]:
+    """E5 (R3) — roll back what the agent moved since ``snapshot``:
+    ``{ok, moved, backups: [{branch, backup_ref, sha, restored_to}],
+    head_restored, head_backup, failed}``."""
+    body: dict[str, Any] = {"snapshot": snapshot, "task_branch": task_branch}
+    if tree:
+        body["tree"] = tree
+    async with _client() as c:
+        r = await c.post(f"/workspaces/{room_id}/git/guard-refs/restore", json=body)
+        r.raise_for_status()
+        return r.json()
+
+
 async def git_prepare_pull_rework_workspace(
     room_id: str, task_branch: str, branch: str, remote_ref: str,
     *, expected_tips: tuple[str, str], conflict_files: list[str],
@@ -1288,6 +1396,40 @@ async def run_workspace_checks(
     # own per-command timeout.
     async with _client(read_timeout=timeout_sec + 60) as c:
         r = await c.post(f"/workspaces/{room_id}/checks/run", json=body)
+        r.raise_for_status()
+        return r.json()
+
+
+async def merge_preview_checks(
+    room_id: str,
+    branch: str,
+    target: str,
+    *,
+    scope: str = "quick",
+    strategy: Optional[str] = None,
+    message: Optional[str] = None,
+    env: Optional[dict[str, str]] = None,
+    timeout_sec: int = 600,
+) -> dict[str, Any]:
+    """internal design notes E6 — the room's checks on the merge result.
+
+    workspaced builds the commit ``branch → target`` would produce (no ref
+    moves), runs the declared ``scope`` checks on it in a throwaway worktree
+    and drops both. Returns ``{preview, checks}``: ``preview.tips`` are the
+    ``(target, branch)`` shas the real merge must still find; ``checks`` is the
+    ``run_checks`` verdict, or ``None`` when no checks ran (conflict, already
+    merged, busy, error — ``preview`` says which). ``env`` is never logged.
+    """
+    body: dict[str, Any] = {"branch": branch, "target": target, "scope": scope, "timeout_sec": timeout_sec}
+    if strategy:
+        body["strategy"] = strategy
+    if message:
+        body["message"] = message
+    if env:
+        body["env"] = env
+    # Several checks run one after another, each up to ``timeout_sec``.
+    async with _client(read_timeout=timeout_sec * 3 + 60) as c:
+        r = await c.post(f"/workspaces/{room_id}/git/merge-preview/checks", json=body)
         r.raise_for_status()
         return r.json()
 

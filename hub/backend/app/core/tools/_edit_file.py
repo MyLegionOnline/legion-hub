@@ -140,18 +140,22 @@ class EditFileTool(Tool):
         task_ref = f" (task/{ctx.task_id})" if ctx.task_id else ""
         commit_msg = f"session:{ctx.session_id}: edit {path}{task_ref}"
         try:
+            from app.core.tools._write_file import task_protected_kw
+
             write_result = await wsd.write_workspace_file(
                 str(ctx.room_id), boundary_path, new_content, commit_message=commit_msg,
+                **await task_protected_kw(ctx),
                 **tree_kw,
             )
-        except wsd.WorkspaceMainProtectedError:
+        except wsd.WorkspaceBranchProtectedError as exc:
             from app.core.room_git_flow import room_working_branch
             from app.core.tools._write_file import main_protected_error
 
             # The edit is on disk; only the commit was refused.
             mark_read(str(ctx.session_id), path, fingerprint(new_content))
             return main_protected_error(
-                path, ctx.task_id, await room_working_branch(ctx.room_id, ctx.db)
+                path, ctx.task_id, await room_working_branch(ctx.room_id, ctx.db),
+                branch=getattr(exc, "branch", "main"),
             )
         mark_read(str(ctx.session_id), path, fingerprint(new_content))
         try:

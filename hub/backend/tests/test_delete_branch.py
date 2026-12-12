@@ -75,15 +75,27 @@ def _db(*rows_by_call):
     return db
 
 
-async def _call(db, room, user, name, discard_result=None):
+def _discard_many(_room_id, names, *, only_if_ancestor_of=None, working_branch=None):
+    """workspaced ``discard-branches``: every name goes (all are ancestors)."""
+    return {"ok": True, "deleted": list(names), "kept": [],
+            "backup_refs": {n: f"refs/legion/trash/{n.replace('/', '-')}@t" for n in names}}
+
+
+async def _call(db, room, user, name, discard_result=None, discard_many=None):
     with patch.object(git_api, "_verify_membership", new_callable=AsyncMock), \
          patch.object(git_api, "emit_event", new_callable=AsyncMock), \
          patch.object(
              git_api.wsd, "git_discard_branch_workspace", new_callable=AsyncMock,
              return_value=discard_result or {"ok": True, "deleted": True,
                                              "backup_ref": "refs/legion/trash/x@t"},
-         ):
-        return await git_api.delete_git_branch(room.id, name, db=db, current_user=user)
+         ), \
+         patch.object(
+             git_api.wsd, "git_discard_branches_workspace", new_callable=AsyncMock,
+             side_effect=discard_many or _discard_many,
+         ) as many:
+        res = await git_api.delete_git_branch(room.id, name, db=db, current_user=user)
+        res._many = many  # type: ignore[attr-defined]
+        return res
 
 
 @pytest.mark.asyncio
@@ -135,9 +147,43 @@ async def test_deletes_goal_branch_and_closes_gate():
     res = await _call(db, room, user, "goal/abc")
 
     assert res.ok is True and res.deleted is True
-    assert res.backup_ref == "refs/legion/trash/x@t"
+    assert res.backup_ref == "refs/legion/trash/goal-abc@t"
     assert goal.review_state == "rejected"
+    assert goal.branch_name is None
     db.commit.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_goal_branch_takes_merged_task_branches_along():
+    """internal design notes E1 (R1): one workspaced call
+    with the goal as the ancestry anchor; a running task's branch is not offered;
+    the tasks whose branches went are resolved, the kept one is untouched."""
+    room, user = _room(), _user()
+    goal = _goal(room.id, "goal/abc", review_state=None)
+    done = _task(room.id, "task/a1", state=TaskState.COMPLETED)
+    kept = _task(room.id, "task/b2", state=TaskState.COMPLETED)
+    running = _task(room.id, "task/c3", state=TaskState.IN_PROGRESS)
+    for t in (done, kept, running):
+        t.goal_id = goal.id
+        t.worktree = None
+
+    def _only_a1(_rid, names, *, only_if_ancestor_of=None, working_branch=None):
+        return {"ok": True, "deleted": ["task/a1", "goal/abc"], "kept": ["task/b2"],
+                "backup_refs": {"goal/abc": "refs/legion/trash/goal-abc@t",
+                                "task/a1": "refs/legion/trash/task-a1@t"}}
+
+    db = _db([], [], [goal], [done, kept, running])  # sessions, task, goal, goal's tasks
+    db.get = AsyncMock(return_value=room)
+
+    res = await _call(db, room, user, "goal/abc", discard_many=_only_a1)
+
+    args, kwargs = res._many.await_args
+    assert args[1] == ["goal/abc", "task/a1", "task/b2"]
+    assert kwargs["only_if_ancestor_of"] == "goal/abc"
+    assert res.cascade_deleted == ["task/a1"]
+    assert done.divergence_state == "resolved"
+    assert kept.divergence_state is None
+    assert goal.branch_name is None
 
 
 @pytest.mark.asyncio

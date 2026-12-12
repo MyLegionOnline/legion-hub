@@ -592,3 +592,184 @@ async def test_quota_stop_fails_the_run(db, dispatched, monkeypatch):
     assert run.status == RUN_FAILED and "quota" in run.error
     plan = _by(await _tasks(db, run), "plan")
     assert plan.state == TaskState.FAILED and plan.stop_reason == "quota"
+
+
+# ---------------------------------------------------------------------------
+# Conditions (internal design notes E1)
+# ---------------------------------------------------------------------------
+
+CHECK_SCHEMA = {"type": "object", "required": ["ok", "problems"],
+                "properties": {"ok": {"type": "boolean"},
+                               "problems": {"type": "array", "items": {"type": "string"}}}}
+
+
+def branch_spec(join: str | None = None) -> dict:
+    nodes = [
+        {**AGENT, "key": "check", "prompt": "Check the server", "output_schema": CHECK_SCHEMA},
+        {**AGENT, "key": "notify", "depends_on": ["check"], "when": "nodes.check.output.ok",
+         "prompt": "Notify: the server is up",
+         "output_schema": {"type": "object", "properties": {"sent": {"type": "boolean"}}}},
+        {**AGENT, "key": "repair", "when": "not nodes.check.output.ok",
+         "prompt": "Fix {{ nodes.check.output.problems }}",
+         "output_schema": {"type": "object", "properties": {"fixed": {"type": "boolean"}}}},
+    ]
+    if join is not None:
+        nodes.append({**AGENT, "key": "final", "depends_on": ["notify", "repair"], "join": join,
+                      "prompt": "Sum up {{ nodes.repair.output }} and {{ nodes.notify.output }}"})
+    return {"roles": {"dev": {}}, "nodes": nodes}
+
+
+async def test_when_takes_one_of_two_branches(db, dispatched):
+    room_id, user_id, agent_id = await _room(db)
+    pdef = await _pipeline(db, room_id, agent_id, branch_spec())
+    run, _ = await engine.create_run(pdef, db, run_input={}, trigger_type="manual")
+    # Both conditional nodes wait for check's output: no tasks yet.
+    assert [t.pipeline_node_key for t in await _tasks(db, run)] == ["check"]
+    assert run.state["nodes"]["repair"]["status"] == engine.NODE_PENDING
+
+    await _finish_task(db, _by(await _tasks(db, run), "check"), output={"ok": True, "problems": []})
+    run = await _tick(db, run)
+    tasks = await _tasks(db, run)
+    assert {t.pipeline_node_key for t in tasks} == {"check", "notify"}
+    assert run.state["nodes"]["repair"]["status"] == engine.NODE_NOT_TAKEN
+    notify = _by(tasks, "notify")
+    assert notify.id in dispatched
+    await _finish_task(db, notify, output={"sent": True})
+    run = await _tick(db, run)
+    assert run.status == RUN_SUCCEEDED  # a not-taken branch is not a partial run
+    report = run.report
+    assert report["counts"].get("not_taken") == 1 and report["failures"] == []
+    from app.core.pipelines.report import finished_text
+
+    assert "2/3 nodes done · 1 not taken" in finished_text(report)
+
+
+async def test_when_other_branch_and_join_all(db, dispatched):
+    room_id, user_id, agent_id = await _room(db)
+    pdef = await _pipeline(db, room_id, agent_id, branch_spec("all"))
+    run, _ = await engine.create_run(pdef, db, run_input={}, trigger_type="manual")
+    await _finish_task(db, _by(await _tasks(db, run), "check"),
+                       output={"ok": False, "problems": ["disk full"]})
+    run = await _tick(db, run)
+    tasks = await _tasks(db, run)
+    assert run.state["nodes"]["notify"]["status"] == engine.NODE_NOT_TAKEN
+    repair = _by(tasks, "repair")
+    assert repair.id in dispatched and "disk full" in repair.description
+    final = _by(tasks, "final")  # a not-taken dependency does not hold `all` back
+    assert final.dispatch_status == DispatchStatus.BLOCKED
+    await _finish_task(db, repair, output={"fixed": True})
+    await db.refresh(final)
+    assert final.id in dispatched
+    assert "node notify was not taken" in final.description
+    assert '"fixed": true' in final.description
+    await _finish_task(db, final)
+    run = await _tick(db, run)
+    assert run.status == RUN_SUCCEEDED
+
+
+async def test_when_join_any_success_ignores_not_taken(db, dispatched):
+    room_id, user_id, agent_id = await _room(db)
+    pdef = await _pipeline(db, room_id, agent_id, branch_spec("any_success"))
+    run, _ = await engine.create_run(pdef, db, run_input={}, trigger_type="manual")
+    await _finish_task(db, _by(await _tasks(db, run), "check"), output={"ok": True, "problems": []})
+    run = await _tick(db, run)
+    # repair is not taken; notify failing leaves no success: final is skipped,
+    # check's success does not count through the not-taken branch.
+    await _finish_task(db, _by(await _tasks(db, run), "notify"), state=TaskState.FAILED,
+                       stop_reason="provider_error")
+    run = await _tick(db, run)
+    assert run.state["nodes"]["final"]["status"] == engine.NODE_SKIPPED
+    assert run.status == RUN_PARTIAL
+
+
+async def test_when_join_any_success_runs_after_the_taken_branch(db, dispatched):
+    room_id, user_id, agent_id = await _room(db)
+    pdef = await _pipeline(db, room_id, agent_id, branch_spec("any_success"))
+    run, _ = await engine.create_run(pdef, db, run_input={}, trigger_type="manual")
+    await _finish_task(db, _by(await _tasks(db, run), "check"), output={"ok": True, "problems": []})
+    run = await _tick(db, run)
+    await _finish_task(db, _by(await _tasks(db, run), "notify"), output={"sent": True})
+    run = await _tick(db, run)
+    final = _by(await _tasks(db, run), "final")
+    assert final.id in dispatched and "node repair was not taken" in final.description
+    await _finish_task(db, final)
+    run = await _tick(db, run)
+    assert run.status == RUN_SUCCEEDED
+
+
+async def test_when_every_any_success_dependency_not_taken(db, dispatched):
+    room_id, user_id, agent_id = await _room(db)
+    spec = {
+        "input_schema": {"type": "object", "properties": {"mode": {"type": "string"}}},
+        "roles": {"dev": {}},
+        "nodes": [
+            {**AGENT, "key": "a", "prompt": "a", "when": 'input.mode == "a"'},
+            {**AGENT, "key": "b", "prompt": "b", "when": 'input.mode == "b"'},
+            {**AGENT, "key": "c", "prompt": "c", "depends_on": ["a", "b"], "join": "any_success"},
+        ],
+    }
+    pdef = await _pipeline(db, room_id, agent_id, spec)
+    run, _ = await engine.create_run(pdef, db, run_input={"mode": "none"}, trigger_type="manual")
+    assert run.state["nodes"]["a"]["status"] == engine.NODE_NOT_TAKEN
+    assert run.state["nodes"]["b"]["status"] == engine.NODE_NOT_TAKEN
+    c = _by(await _tasks(db, run), "c")
+    assert c.id in dispatched
+    await _finish_task(db, c)
+    run = await _tick(db, run)
+    assert run.status == RUN_SUCCEEDED
+
+
+async def test_when_source_failed_skips_the_node(db, dispatched):
+    room_id, user_id, agent_id = await _room(db)
+    pdef = await _pipeline(db, room_id, agent_id, branch_spec())
+    run, _ = await engine.create_run(pdef, db, run_input={}, trigger_type="manual")
+    await _finish_task(db, _by(await _tasks(db, run), "check"), state=TaskState.FAILED,
+                       stop_reason="provider_error")
+    run = await _tick(db, run)
+    assert run.state["nodes"]["notify"]["status"] == engine.NODE_SKIPPED
+    assert run.state["nodes"]["repair"]["status"] == engine.NODE_SKIPPED
+    assert run.status == RUN_FAILED
+
+
+async def test_when_in_a_group_per_copy(db, dispatched):
+    room_id, user_id, agent_id = await _room(db)
+    spec = {
+        "input_schema": {"type": "object", "properties": {"hosts": {"type": "array", "items": {
+            "type": "object", "properties": {"name": {"type": "string"},
+                                             "down": {"type": "boolean"}}}}}},
+        "roles": {"dev": {}},
+        "nodes": [
+            {"key": "per_host", "type": "group", "for_each": "input.hosts", "nodes": [
+                {**AGENT, "key": "fix", "when": "item.down", "prompt": "Fix {{ item.name }}",
+                 "output_schema": {"type": "object", "properties": {"done": {"type": "boolean"}}}},
+                {**AGENT, "key": "note", "depends_on": ["fix"], "prompt": "Note {{ nodes.fix.output }}",
+                 "output_schema": {"type": "object", "properties": {"text": {"type": "string"}}}},
+            ]},
+        ],
+    }
+    pdef = await _pipeline(db, room_id, agent_id, spec)
+    run, _ = await engine.create_run(
+        pdef, db, run_input={"hosts": [{"name": "a", "down": True}, {"name": "b", "down": False}]},
+        trigger_type="manual",
+    )
+    tasks = await _tasks(db, run)
+    fix0, fix1 = _by(tasks, "fix", 0), _by(tasks, "fix", 1)
+    assert fix0.id in dispatched
+    # Copy 1: fix is closed without work, its note goes on with a null input.
+    assert fix1.id not in dispatched
+    assert fix1.state == TaskState.COMPLETED and fix1.stop_reason == engine.STOP_REASON_NOT_TAKEN
+    assert fix1.output is None
+    note1 = _by(tasks, "note", 1)
+    await db.refresh(note1)
+    assert note1.id in dispatched and "node fix was not taken" in note1.description
+    await _finish_task(db, fix0, output={"done": True})
+    note0 = _by(await _tasks(db, run), "note", 0)
+    assert note0.id in dispatched and '"done": true' in note0.description
+    for t in (note0, note1):
+        await db.refresh(t)
+        await _finish_task(db, t, output={"text": "ok"})
+    run = await _tick(db, run)
+    assert run.status == RUN_SUCCEEDED
+    rows = {(r["key"], r["item"]): r for r in run.report["nodes"]}
+    assert rows[("fix", 1)]["status"] == "not_taken" and rows[("fix", 0)]["status"] == "completed"
+    assert run.report["failures"] == []

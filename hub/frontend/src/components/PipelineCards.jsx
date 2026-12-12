@@ -22,6 +22,7 @@ import { useEffect, useState } from 'react';
 import { OPEN_ROOM_TAB_EVENT, inputCls, inputStyle } from '../lib/pipelineUi';
 import { pt } from '../lib/pipelinesI18n';
 import { ruleSummary } from '../lib/scheduleRule';
+import { specConditions } from '../lib/pipelineSpec';
 import { PipelineGraph } from './PipelineGraph';
 import { WebhookSecret } from './PipelineWebhooks';
 import { Clock, Webhook, Workflow, CheckCircle, AlertTriangle, XCircle, Ban, ChevronDown, ChevronUp, GitMerge, Loader2 } from 'lucide-react';
@@ -410,6 +411,7 @@ function PipelineProposalCard({ msg, token, roomId }) {
   }, [roomId, token, resolved]);
 
   const nodeCount = (spec.nodes || []).reduce((n, node) => n + 1 + ((node.nodes || []).length), 0);
+  const conditions = Array.isArray(md.conditions) ? md.conditions : specConditions(spec);
   const unbound = roleKeys.filter(r => !roles[r]);
 
   const call = async (action, body) => {
@@ -486,6 +488,17 @@ function PipelineProposalCard({ msg, token, roomId }) {
         {showGraph && (
           <div className="rounded-lg p-1 overflow-auto max-h-80" style={{ background: 'var(--bg-card)' }}>
             <PipelineGraph spec={spec} />
+          </div>
+        )}
+
+        {conditions.length > 0 && (
+          <div className="flex flex-col gap-0.5" data-testid="pipeline-proposal-conditions">
+            <span className="text-[10px] font-semibold" style={{ color: 'var(--text-secondary)' }}>{pt('proposalConditions')}</span>
+            {conditions.map((c, i) => (
+              <p key={i} className="text-[10px] font-mono" style={{ color: 'var(--text-secondary)' }}>
+                {c.node} — <span style={{ color: '#f59e0b' }}>{pt('whenBadge', { when: c.when })}</span>
+              </p>
+            ))}
           </div>
         )}
 

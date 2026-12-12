@@ -328,8 +328,9 @@ def enabled_groups(hints: TaskToolHints) -> frozenset[str]:
 #: Groups a ChatMaster dialogue keeps behind ``load_tools``.  Its other tools
 #: stay in full (internal design notes S3); the pipeline tools
 #: are only needed when the person talks about pipelines
-#: (internal design notes E7).
-CM_DEFERRED_GROUPS = frozenset({"pipeline"})
+#: (internal design notes E7); the git branch tools only when the person
+#: talks about branches (internal design notes E4).
+CM_DEFERRED_GROUPS = frozenset({"pipeline", "git"})
 
 
 def cm_dialogue_offer(registry: Any, allowed: Optional[Iterable[str]]) -> Optional[ToolOffer]:

@@ -1207,6 +1207,7 @@ async def change_task_state(
                         "branch": merge_result.get("branch"),
                         "target": merge_result.get("target"),
                         "merge_commit": task.merge_commit,
+                        "merge_checks": merge_result.get("merge_checks"),
                     },
                 )
             elif merge_result.get("conflict"):
@@ -1797,6 +1798,18 @@ async def merge_reviewed_task_branch(
 
     merge_result = await merge_task_branch(str(room_id), task, db)
 
+    if merge_result.get("checks_failed"):
+        # internal design notes E6 — merged nothing; the task is
+        # parked for the divergence review (MERGE_CHECKS_FAILED already emitted).
+        await db.commit()
+        failed = ", ".join((merge_result.get("merge_checks") or {}).get("failed") or []) or "the checks"
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Branch {merge_result.get('branch')} merges into {merge_result.get('target')}, but "
+                f"{failed} fail on the result — nothing was merged; open the divergence review"
+            ),
+        )
     if merge_result.get("conflict"):
         # GIT_CONFLICT already emitted by merge_task_branch. Leave the task
         # COMPLETED and let the user resolve the conflict or return it to review.
@@ -1826,6 +1839,7 @@ async def merge_reviewed_task_branch(
             "branch": merge_result.get("branch"),
             "target": merge_result.get("target"),
             "merge_commit": task.merge_commit,
+            "merge_checks": merge_result.get("merge_checks"),
         },
     )
     await db.commit()
@@ -1866,6 +1880,12 @@ async def get_divergence_review(
         "task_id": str(task_id),
         "divergence_state": state,
         "branch": task.branch_name,
+        # internal design notes E6 — "checks_failed": the branch
+        # merges, the quick checks fail on the result (take_branch skips them).
+        "divergence_kind": task.divergence_kind or "conflict",
+        "checks_failure": (
+            await _checks_failure(task_id=task.id, db=db) if task.divergence_kind == "checks_failed" else None
+        ),
         "analysis": (ev.event_metadata or {}).get("analysis") if ev else None,
         "report": (ev.event_metadata or {}).get("report") if ev else None,
         "reviewed_at": ev.timestamp.isoformat() if ev else None,
@@ -2733,3 +2753,16 @@ async def complete_session(
         },
     )
     return enriched
+
+
+async def _checks_failure(*, db, task_id=None, goal_id=None) -> dict | None:
+    """E6: the failing checks of the latest ``MERGE_CHECKS_FAILED`` event."""
+    from app.core.merge_checks import latest_checks_failure
+
+    ev = await latest_checks_failure(db, task_id=task_id, goal_id=goal_id)
+    if ev is None:
+        return None
+    meta = ev.event_metadata or {}
+    return {k: meta.get(k) for k in ("scope", "failed_checks", "results", "tail", "target")} | {
+        "at": ev.timestamp.isoformat(),
+    }

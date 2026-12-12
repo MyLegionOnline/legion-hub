@@ -140,6 +140,9 @@ class FileWriteRequest(BaseModel):
     # internal design notes: write into (and commit on the
     # branch of) this task's own worktree (``<task8>``) instead of /workspace.
     tree: Optional[str] = None
+    # internal design notes E5: an agent's write in a task
+    # does not commit while HEAD is on one of these (409, as for ``main``).
+    protected_branches: list[str] = Field(default_factory=list)
 
 
 class FileWriteResponse(BaseModel):
@@ -532,6 +535,8 @@ class GitBranchInfo(BaseModel):
     ahead: Optional[int] = None
     behind: Optional[int] = None
     merged: Optional[bool] = None
+    # The recorded base does not resolve (deleted goal branch) — counts are None.
+    base_missing: bool = False
 
 
 class GitListBranchesResponse(BaseModel):
@@ -605,6 +610,78 @@ class GitDiscardBranchResponse(BaseModel):
     ok: bool = False
     deleted: bool = False
     backup_ref: Optional[str] = None
+    busy: bool = False
+    stderr: str = ""
+
+
+class GitDiscardBranchesRequest(BaseModel):
+    names: list[str] = Field(default_factory=list)
+    # Discard a name (other than this one) only when it is an ancestor of it.
+    only_if_ancestor_of: Optional[str] = None
+    working_branch: Optional[str] = None
+
+
+class GitDiscardBranchesResponse(BaseModel):
+    ok: bool = False
+    deleted: list[str] = Field(default_factory=list)
+    kept: list[str] = Field(default_factory=list)
+    backup_refs: dict[str, str] = Field(default_factory=dict)
+    busy: bool = False
+    stderr: str = ""
+
+
+class GitMergedBranchesRequest(BaseModel):
+    # branch → base, the same map the branch tree uses (internal design notes E4).
+    bases: dict[str, str] = Field(default_factory=dict)
+    working_branch: Optional[str] = None
+
+
+class GitMergedBranch(BaseModel):
+    name: str
+    sha: str = ""
+    base: Optional[str] = None
+    # The ref this branch's work is fully in (its base, else the working branch).
+    merged_into: Optional[str] = None
+    # Checked out in a linked worktree (a task tree).
+    worktree: bool = False
+
+
+class GitMergedBranchesResponse(BaseModel):
+    working_branch: Optional[str] = None
+    working_sha: Optional[str] = None
+    branches: list[GitMergedBranch] = Field(default_factory=list)
+
+
+class GitDiscardMergedRequest(BaseModel):
+    # branch → base; each is checked again under the room lock before deletion.
+    targets: dict[str, Optional[str]] = Field(default_factory=dict)
+    working_branch: Optional[str] = None
+
+
+class GitGuardSnapshotRequest(BaseModel):
+    """internal design notes E5 — refs a task's agent must not move."""
+
+    task_branch: str
+    working_branch: Optional[str] = None
+
+
+class GitGuardRestoreRequest(BaseModel):
+    snapshot: dict = Field(default_factory=dict)
+    task_branch: Optional[str] = None
+    # The task's own worktree (``<task8>``): HEAD goes back there.
+    tree: Optional[str] = None
+
+
+class GitKeptBranch(BaseModel):
+    name: str
+    reason: str  # protected | gone | worktree | not_merged | failed
+
+
+class GitDiscardMergedResponse(BaseModel):
+    ok: bool = False
+    deleted: list[str] = Field(default_factory=list)
+    kept: list[GitKeptBranch] = Field(default_factory=list)
+    backup_refs: dict[str, str] = Field(default_factory=dict)
     busy: bool = False
     stderr: str = ""
 
@@ -685,6 +762,18 @@ class ChecksRunResponse(BaseModel):
     scope: str
     results: list[CheckRunResult] = Field(default_factory=list)
     error: Optional[str] = None
+
+
+class MergePreviewChecksRequest(BaseModel):
+    """internal design notes E6 — check ``branch → target`` before merging it."""
+    branch: str
+    target: str
+    scope: Literal["quick", "full"] = "quick"
+    # The ``-X`` option the real merge will use (``None`` — a plain 3-way merge).
+    strategy: Optional[Literal["ours", "theirs"]] = None
+    message: Optional[str] = None
+    timeout_sec: int = Field(default=600, ge=1, le=3600)
+    env: Optional[dict[str, str]] = None
 
 
 class RunStartResponse(BaseModel):

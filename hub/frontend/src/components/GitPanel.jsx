@@ -3,7 +3,7 @@ import {
   GitBranch, GitMerge, GitCommit, Settings, Link2, Download, Upload,
   MoreHorizontal, CheckCircle2, XCircle, Loader2, AlertTriangle, Rocket,
   ExternalLink, Flag, Zap, ChevronRight, ChevronDown, Maximize2, X, RotateCcw,
-  GitCompare, Trash2, Pencil,
+  GitCompare, Trash2, Pencil, Wrench,
 } from 'lucide-react';
 import { useGitState, useGateActions } from '../context/GitStateContext';
 import { CiBadge, RiskBadge } from './GitFlowCards';
@@ -211,6 +211,24 @@ function mergeLabel(node, workingBranch) {
   return `→ ${short}`;
 }
 
+/* Branches still to land (not merged, not retired), and how many of them
+ * diverged — the summary under the gates must not say "everything is merged"
+ * while they exist (internal design notes E8). */
+function countOpenNodes(nodes) {
+  let open = 0;
+  let diverged = 0;
+  for (const b of nodes || []) {
+    if (b.kind !== 'main' && b.kind !== 'dev' && b.merged !== true && b.retired !== true) {
+      open++;
+      if (b.diverged) diverged++;
+    }
+    const sub = countOpenNodes(b.children);
+    open += sub.open;
+    diverged += sub.diverged;
+  }
+  return { open, diverged };
+}
+
 function countMergedNodes(nodes) {
   let n = 0;
   for (const b of nodes) {
@@ -272,6 +290,8 @@ function BranchRow({ node, depth }) {
           <button
             className="p-0.5 rounded flex-shrink-0"
             style={{ color: 'var(--text-muted)' }}
+            aria-expanded={isExpanded}
+            data-testid="git-branch-toggle"
             onClick={e => { e.stopPropagation(); toggleExpand(node.name); }}
           >
             {isExpanded ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
@@ -301,6 +321,16 @@ function BranchRow({ node, depth }) {
         )}
         {!dense && node.behind > 0 && (
           <span className="text-[8px] flex-shrink-0 ml-0.5" style={{ color: '#f87171' }}>▼{node.behind}</span>
+        )}
+        {node.base_missing && (
+          <span
+            data-testid="git-base-missing"
+            className="text-[8px] px-1 py-0.5 rounded-full flex-shrink-0 ml-0.5"
+            style={{ color: '#fbbf24', background: 'rgba(251,191,36,0.12)' }}
+            title={`The base branch ${node.base || ''} no longer exists — ahead/behind unknown`}
+          >
+            base deleted
+          </span>
         )}
 
         {node.ci_status && <CiBadge status={node.ci_status} />}
@@ -457,7 +487,14 @@ function BranchRow({ node, depth }) {
       {node.diverged && (
         <div style={{ paddingLeft: `${4 + depth * 12 + 16}px` }} className="pb-0.5">
           <span className="text-[9px]" style={{ color: '#fbbf24' }}>
-            {node.divergence_state === 'reviewed'
+            {node.divergence_kind === 'checks_failed'
+              // branch_hygiene_plan E6 — merges cleanly, the checks fail on the result.
+              ? (node.divergence_state === 'reviewed'
+                ? `The checks fail after merging into ${base} — review in chat, choose an action`
+                : node.divergence_state === 'reviewing'
+                ? `The checks fail after merging into ${base} — ChatMaster is reviewing…`
+                : `The branch merges into ${base}, but the checks fail on the result — nothing was merged, a review is needed`)
+              : node.divergence_state === 'reviewed'
               ? `The branch has diverged from ${base} — review in chat, choose an action`
               : node.divergence_state === 'reviewing'
               ? `The branch has diverged from ${base} — ChatMaster is reviewing…`
@@ -483,9 +520,11 @@ export function BranchTree({ dense = true, onShowDiff, roomId, token, onRelease,
 
   // ── Expand state (persisted per-room) ──────────────────────────────────
   const expandKey = `git_expanded_${roomId}`;
+  // Default: release and working branch open, so task and goal branches are
+  // visible in a room nobody has looked at yet (E8: dev collapsed hid them all).
   const [expanded, setExpanded] = useState(() => {
-    try { return new Set(JSON.parse(localStorage.getItem(expandKey) || 'null') || [releaseBranch]); }
-    catch { return new Set([releaseBranch]); }
+    try { return new Set(JSON.parse(localStorage.getItem(expandKey) || 'null') || [releaseBranch, workingBranch]); }
+    catch { return new Set([releaseBranch, workingBranch]); }
   });
 
   const toggleExpand = useCallback((name) => {
@@ -572,7 +611,12 @@ export function BranchTree({ dense = true, onShowDiff, roomId, token, onRelease,
       }
 
       data = await res.json().catch(() => ({}));
-      if (res.ok) {
+      if (res.ok && data.ok === false) {
+        // workspace/merge answers 200 with ok=false: a conflict, or (E6) the
+        // checks failing on the merge result — nothing was merged.
+        invalidate();
+        setErrors(e => ({ ...e, [node.name]: (data.stderr || 'merge failed').split('\n')[0] }));
+      } else if (res.ok) {
         invalidate();
       } else {
         setErrors(e => ({ ...e, [node.name]: data.detail || `HTTP ${res.status}` }));
@@ -590,8 +634,10 @@ export function BranchTree({ dense = true, onShowDiff, roomId, token, onRelease,
     setPending(node.name);
     setErrors(e => ({ ...e, [node.name]: null }));
     try {
+      // branch_hygiene_plan E3 — a goal branch has its own review endpoint.
+      const subject = node.entity?.type === 'goal' ? 'goals' : 'tasks';
       const res = await fetch(
-        `${API}/api/v1/rooms/${roomId}/tasks/${node.entity?.id}/divergence-review`,
+        `${API}/api/v1/rooms/${roomId}/${subject}/${node.entity?.id}/divergence-review`,
         { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
       );
       const data = await res.json().catch(() => ({}));
@@ -671,11 +717,25 @@ export function BranchTree({ dense = true, onShowDiff, roomId, token, onRelease,
   const deleteBranch = useCallback(async (node) => {
     if (deleteState[node.name]?.status === 'pending') return;
     const what = node.entity?.title ? `"${node.entity.title}" (${node.name})` : `"${node.name}"`;
+    // A goal branch takes along the task branches already in it (backend checks
+    // ancestry again); the others move under the working branch.
+    const taskChildren = node.kind === 'goal'
+      ? (node.children || []).filter(c => c.kind === 'task')
+      : [];
+    const goingAlong = taskChildren.filter(c => c.merged === true && c.can_delete);
+    const staying = taskChildren.filter(c => !goingAlong.includes(c));
+    const childLabel = c => (c.entity?.title ? `${c.entity.title} (${c.name})` : c.name);
     if (!window.confirm(
       `Delete branch ${what}?\n\n` +
       'The commits will go to the backup tag refs/legion/trash/ and the branch will disappear from the tree. ' +
       'The linked task will be cancelled and the goal\'s open gate closed. ' +
-      'The remote repository is not affected.'
+      'The remote repository is not affected.' +
+      (goingAlong.length
+        ? `\n\nTask branches already in the goal will be deleted with it:\n${goingAlong.map(c => `• ${childLabel(c)}`).join('\n')}`
+        : '') +
+      (staying.length
+        ? `\n\nThese task branches stay and move under ${workingBranch}:\n${staying.map(c => `• ${childLabel(c)}`).join('\n')}`
+        : '')
     )) return;
     setDeleteState(s => ({ ...s, [node.name]: { status: 'pending' } }));
     try {
@@ -685,7 +745,11 @@ export function BranchTree({ dense = true, onShowDiff, roomId, token, onRelease,
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.ok) {
-        setDeleteState(s => ({ ...s, [node.name]: { status: 'ok', msg: `"${node.name}" deleted.` } }));
+        const along = (data.cascade_deleted || []).length;
+        setDeleteState(s => ({ ...s, [node.name]: {
+          status: 'ok',
+          msg: `"${node.name}" deleted${along ? ` with ${along} task branch(es)` : ''}.`,
+        } }));
         invalidate();
       } else {
         setDeleteState(s => ({ ...s, [node.name]: { status: 'error', msg: data.detail || `HTTP ${res.status}` } }));
@@ -693,7 +757,65 @@ export function BranchTree({ dense = true, onShowDiff, roomId, token, onRelease,
     } catch (err) {
       setDeleteState(s => ({ ...s, [node.name]: { status: 'error', msg: err.message || 'Error' } }));
     }
-  }, [roomId, token, invalidate, deleteState]);
+  }, [roomId, token, invalidate, deleteState, workingBranch]);
+
+  // ── Clean up merged (branch_hygiene_plan E4): dry run → confirm → apply ──
+  const [cleanupState, setCleanupState] = useState(null);
+
+  const cleanupMerged = useCallback(async () => {
+    if (cleanupState?.status === 'pending') return;
+    setCleanupState({ status: 'pending' });
+    const auth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    const url = `${API}/api/v1/rooms/${roomId}/git/cleanup`;
+    try {
+      const res = await fetch(url, { method: 'POST', headers: auth, body: JSON.stringify({ dry_run: true }) });
+      const plan = await res.json().catch(() => ({}));
+      if (!res.ok || !plan.ok) {
+        setCleanupState({ status: 'error', msg: plan.detail || plan.error || `HTTP ${res.status}` });
+        return;
+      }
+      const label = b => (b.title ? `${b.title} (${b.name})` : b.name);
+      const skipped = plan.skipped || [];
+      const skippedText = skipped.length
+        ? `\n\nMerged but kept:\n${skipped.map(b => `• ${label(b)} — ${b.reason}`).join('\n')}`
+        : '';
+      const candidates = plan.candidates || [];
+      if (candidates.length === 0) {
+        setCleanupState({
+          status: 'ok',
+          msg: `Nothing to clean up${skipped.length ? ` — ${skipped.length} merged branch(es) are still in use` : ''}.`,
+        });
+        return;
+      }
+      if (!window.confirm(
+        `Delete ${candidates.length} merged branch(es)?\n\n` +
+        candidates.map(b => `• ${label(b)} — in ${b.merged_into}`).join('\n') +
+        '\n\nEach branch is backed up under refs/legion/trash/. The remote repository is not affected.' +
+        skippedText
+      )) {
+        setCleanupState(null);
+        return;
+      }
+      const applyRes = await fetch(url, {
+        method: 'POST', headers: auth,
+        body: JSON.stringify({ dry_run: false, names: candidates.map(b => b.name) }),
+      });
+      const data = await applyRes.json().catch(() => ({}));
+      if (applyRes.ok) {
+        const kept = (data.kept || []).length;
+        setCleanupState({
+          status: data.ok ? 'ok' : 'error',
+          msg: `Deleted ${(data.deleted || []).length} branch(es)${kept ? `, ${kept} kept` : ''}.`
+            + (data.error ? ` ${data.error}` : ''),
+        });
+        invalidate();
+      } else {
+        setCleanupState({ status: 'error', msg: data.detail || `HTTP ${applyRes.status}` });
+      }
+    } catch (err) {
+      setCleanupState({ status: 'error', msg: err.message || 'Error' });
+    }
+  }, [roomId, token, invalidate, cleanupState]);
 
   const mergedCount = countMergedNodes(nodes);
 
@@ -722,6 +844,28 @@ export function BranchTree({ dense = true, onShowDiff, roomId, token, onRelease,
             {showMerged ? <ChevronDown size={9} /> : <ChevronRight size={9} />}
             {showMerged ? 'Hide merged' : `Show merged (${mergedCount})`}
           </button>
+        )}
+        {mergedCount > 0 && (
+          <button
+            data-testid="git-cleanup-merged"
+            onClick={cleanupMerged}
+            disabled={cleanupState?.status === 'pending'}
+            title="Delete local branches whose work is already merged (backed up, remote untouched)"
+            className="flex items-center gap-1 text-[9px] px-2 py-1 rounded-lg self-start"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {cleanupState?.status === 'pending' ? <Loader2 size={9} className="animate-spin" /> : <Trash2 size={9} />}
+            Clean up merged
+          </button>
+        )}
+        {cleanupState?.msg && (
+          <p
+            data-testid="git-cleanup-result"
+            className="text-[9px] px-2"
+            style={{ color: cleanupState.status === 'error' ? '#f87171' : 'var(--text-muted)' }}
+          >
+            {cleanupState.msg}
+          </p>
         )}
       </div>
     </TreeCtx.Provider>
@@ -1011,6 +1155,27 @@ export function GitPanel({ roomId, token, onShowDiff, onReviewPullConflict }) {
   const [forcePush, setForcePush] = useState(false);
   const [promoting, setPromoting] = useState(false);
   const [promoStatus, setPromoStatus] = useState(null);
+  // branch_hygiene_plan E7 — "Repair branches": the report lands in the chat as a card.
+  const [repairState, setRepairState] = useState(null);
+
+  const repairBranches = async () => {
+    if (repairState?.status === 'pending') return;
+    setRepairState({ status: 'pending' });
+    try {
+      const res = await fetch(`${API}/api/v1/rooms/${roomId}/git/repair`, {
+        method: 'POST', headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        setRepairState({ status: 'ok', msg: `${data.summary} The report is in the chat.` });
+        invalidate();
+      } else {
+        setRepairState({ status: 'error', msg: data.detail || data.error || `HTTP ${res.status}` });
+      }
+    } catch (err) {
+      setRepairState({ status: 'error', msg: err.message || 'Error' });
+    }
+  };
 
   const conn = state?.connection;
   const hasRepo = Boolean(conn?.repo_url);
@@ -1022,6 +1187,7 @@ export function GitPanel({ roomId, token, onShowDiff, onReviewPullConflict }) {
   const releaseBranch = flow?.release_branch ?? 'main';
   const devNode = findBranchNode(state?.branches, workingBranch);
   const pendingAhead = devNode?.ahead ?? 0;
+  const openBranches = countOpenNodes(state?.branches);
   // internal design notes Stage 5 — another room published into the
   // shared remote `main`; a Pull brings it into the working branch.
   const remoteAhead = flow?.release_remote_ahead ?? 0;
@@ -1130,6 +1296,69 @@ export function GitPanel({ roomId, token, onShowDiff, onReviewPullConflict }) {
                 </span>
               )}
             </div>
+            <div className="flex flex-col gap-1">
+              <div className="flex gap-1.5">
+                <button
+                  onClick={pull}
+                  disabled={pulling || pushing}
+                  className="flex flex-1 items-center justify-center gap-1 text-[10px] py-1.5 rounded-xl"
+                  style={{ background: 'var(--bg-hover)', color: 'var(--text-primary)', opacity: pulling ? 0.7 : 1 }}
+                  title="Pull from Git"
+                >
+                  {pulling ? <Loader2 size={10} className="animate-spin" /> : <Download size={10} />}
+                  {pulling ? 'Pulling…' : '↓ Pull'}
+                </button>
+                <button
+                  onClick={push}
+                  disabled={pulling || pushing}
+                  className="flex flex-1 items-center justify-center gap-1 text-[10px] py-1.5 rounded-xl"
+                  style={{ background: 'var(--accent)', color: 'white', opacity: pushing ? 0.7 : 1, boxShadow: forcePush ? '0 0 0 1px #fbbf24' : 'none' }}
+                  title={forcePush ? 'Force push enabled' : 'Push to Git'}
+                >
+                  {pushing ? <Loader2 size={10} className="animate-spin" /> : <Upload size={10} />}
+                  {pushing ? 'Pushing…' : (forcePush ? '↑ Force push' : '↑ Push')}
+                </button>
+                <div className="relative">
+                  <button
+                    onClick={() => setShowOverflow(v => !v)}
+                    className="p-1.5 rounded-xl"
+                    style={{ background: 'var(--bg-hover)', color: showOverflow ? 'var(--text-primary)' : 'var(--text-muted)' }}
+                    title="More operations"
+                  >
+                    <MoreHorizontal size={12} />
+                  </button>
+                  {showOverflow && (
+                    <>
+                      <div className="fixed inset-0 z-10" onClick={() => setShowOverflow(false)} />
+                      <div
+                        className="absolute right-0 top-full mt-1 z-20 flex flex-col gap-0.5 rounded-xl p-1.5 min-w-[200px]"
+                        style={{ background: 'var(--bg-panel)', border: '1px solid var(--border)', boxShadow: '0 4px 16px rgba(0,0,0,0.25)' }}
+                      >
+                        <label
+                          className="flex items-center gap-1.5 text-[9px] px-2 py-1.5 rounded-lg cursor-pointer select-none"
+                          style={{ color: forcePush ? '#f87171' : 'var(--text-muted)' }}
+                        >
+                          <input type="checkbox" checked={forcePush} onChange={e => setForcePush(e.target.checked)} className="h-3 w-3" />
+                          Force push (overwrite the remote)
+                        </label>
+                        <button
+                          onClick={() => { setShowOverflow(false); setGitModal(true); }}
+                          className="flex items-center gap-1.5 text-[10px] px-2 py-1.5 rounded-lg text-left hover:bg-[var(--bg-hover)]"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          <Settings size={10} /> Adopt / reconnect
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+              {opStatus && (
+                <p className="text-[9px] px-1" style={{ color: opStatus.type === 'ok' ? '#4ade80' : '#f87171' }}>
+                  {opStatus.msg}
+                </p>
+              )}
+            </div>
           </>
         ) : (
           <button
@@ -1153,7 +1382,7 @@ export function GitPanel({ roomId, token, onShowDiff, onReviewPullConflict }) {
             <AlertTriangle size={12} style={{ color: '#fbbf24', flexShrink: 0 }} />
             <span className="flex-1">
               {releaseBranch} on the remote has {remoteAhead} commit(s) {workingBranch} does not have yet.
-              Pull them in before you publish.
+              Pull them in before you merge.
             </span>
             <button
               data-testid="release-remote-pull"
@@ -1167,10 +1396,15 @@ export function GitPanel({ roomId, token, onShowDiff, onReviewPullConflict }) {
           </div>
         )}
         {gates.length === 0 ? (
-          <p className="text-[10px] text-center px-2 py-1" style={{ color: 'var(--text-muted)' }}>
+          <p data-testid="git-merge-summary" className="text-[10px] text-center px-2 py-1" style={{ color: 'var(--text-muted)' }}>
+            {openBranches.open > 0
+              ? `${openBranches.open} branch(es) not merged yet`
+                + (openBranches.diverged > 0 ? `, ${openBranches.diverged} need a divergence review` : '')
+                + '. '
+              : 'Everything is merged. '}
             {pendingAhead > 0
-              ? `Everything is merged. ${workingBranch} has ${pendingAhead} commit(s) to publish.`
-              : `Everything is merged. ${workingBranch} has nothing to publish.`}
+              ? `${workingBranch} has ${pendingAhead} commit(s) to merge into ${releaseBranch}.`
+              : `${workingBranch} has nothing to merge into ${releaseBranch}.`}
           </p>
         ) : (
           gates.map(gate => {
@@ -1182,26 +1416,6 @@ export function GitPanel({ roomId, token, onShowDiff, onReviewPullConflict }) {
               : <PromotionGateItem key={gate.id} gate={gate} roomId={roomId} token={token} />;
           })
         )}
-
-        {!hasOpenPromotion && pendingAhead > 0 && flow?.promote_policy === 'manual' && (
-          <div className="flex flex-col gap-1">
-            <button
-              data-testid="publish-to-main"
-              onClick={openPromotion}
-              disabled={promoting}
-              className="flex items-center justify-center gap-1.5 text-xs py-2 rounded-xl"
-              style={{ background: 'var(--accent)', color: 'white', opacity: promoting ? 0.5 : 1 }}
-            >
-              {promoting ? <Loader2 size={12} className="animate-spin" /> : <Rocket size={12} />}
-              Publish to {releaseBranch}
-            </button>
-            {promoStatus && (
-              <p className="text-[9px] text-center" style={{ color: promoStatus.type === 'ok' ? '#4ade80' : '#f87171' }}>
-                {promoStatus.msg}
-              </p>
-            )}
-          </div>
-        )}
       </div>
 
       {/* ── Branch tree ───────────────────────────────────────────────────── */}
@@ -1211,15 +1425,36 @@ export function GitPanel({ roomId, token, onShowDiff, onReviewPullConflict }) {
           style={{ background: 'var(--bg-card)', borderBottom: '1px solid var(--border)' }}
         >
           <span className="text-[10px] font-medium" style={{ color: 'var(--text-muted)' }}>Branches</span>
-          <button
-            onClick={() => setTreeModal(true)}
-            className="p-0.5 rounded hover:bg-[var(--bg-hover)]"
-            style={{ color: 'var(--text-muted)' }}
-            title="Expand the tree"
-          >
-            <Maximize2 size={11} />
-          </button>
+          <div className="flex items-center gap-0.5">
+            <button
+              data-testid="git-repair-branches"
+              onClick={repairBranches}
+              disabled={repairState?.status === 'pending'}
+              className="p-0.5 rounded hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-muted)' }}
+              title="Repair branches: fix stale records, re-check divergences, list what can be cleaned up"
+            >
+              {repairState?.status === 'pending' ? <Loader2 size={11} className="animate-spin" /> : <Wrench size={11} />}
+            </button>
+            <button
+              onClick={() => setTreeModal(true)}
+              className="p-0.5 rounded hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-muted)' }}
+              title="Expand the tree"
+            >
+              <Maximize2 size={11} />
+            </button>
+          </div>
         </div>
+        {repairState?.msg && (
+          <p
+            data-testid="git-repair-result"
+            className="text-[9px] px-2 py-1"
+            style={{ background: 'var(--bg-card)', color: repairState.status === 'error' ? '#f87171' : 'var(--text-muted)' }}
+          >
+            {repairState.msg}
+          </p>
+        )}
         <div className="px-1 py-1" style={{ background: 'var(--bg-card)' }}>
           <BranchTree
             key={`sidebar-${roomId}`}
@@ -1231,74 +1466,26 @@ export function GitPanel({ roomId, token, onShowDiff, onReviewPullConflict }) {
             token={token}
           />
         </div>
-      </div>
-
-      {/* ── Operations ────────────────────────────────────────────────────── */}
-      {hasRepo && (
-        <div className="flex flex-col gap-1">
-          <div className="flex gap-1.5">
+        {!hasOpenPromotion && pendingAhead > 0 && flow?.promote_policy === 'manual' && (
+          <div className="flex flex-col gap-1 px-1.5 pb-1.5" style={{ background: 'var(--bg-card)' }}>
             <button
-              onClick={pull}
-              disabled={pulling || pushing}
-              className="flex flex-1 items-center justify-center gap-1 text-[10px] py-1.5 rounded-xl"
-              style={{ background: 'var(--bg-hover)', color: 'var(--text-primary)', opacity: pulling ? 0.7 : 1 }}
-              title="Pull from Git"
+              data-testid="publish-to-main"
+              onClick={openPromotion}
+              disabled={promoting}
+              className="flex w-full items-center justify-center gap-1.5 text-[10px] py-1.5 rounded-xl hover:bg-[var(--bg-hover)]"
+              style={{ border: '1px solid var(--border)', color: 'var(--text-secondary)', opacity: promoting ? 0.5 : 1 }}
             >
-              {pulling ? <Loader2 size={10} className="animate-spin" /> : <Download size={10} />}
-              {pulling ? 'Pulling…' : '↓ Pull'}
+              {promoting ? <Loader2 size={11} className="animate-spin" /> : <GitMerge size={11} />}
+              Merge '{workingBranch}' to {releaseBranch}
             </button>
-            <button
-              onClick={push}
-              disabled={pulling || pushing}
-              className="flex flex-1 items-center justify-center gap-1 text-[10px] py-1.5 rounded-xl"
-              style={{ background: forcePush ? 'rgba(239,68,68,0.15)' : 'var(--bg-hover)', color: forcePush ? '#f87171' : 'var(--text-primary)', opacity: pushing ? 0.7 : 1 }}
-              title={forcePush ? 'Force push enabled' : 'Push to Git'}
-            >
-              {pushing ? <Loader2 size={10} className="animate-spin" /> : <Upload size={10} />}
-              {pushing ? 'Pushing…' : '↑ Push'}
-            </button>
-            <div className="relative">
-              <button
-                onClick={() => setShowOverflow(v => !v)}
-                className="p-1.5 rounded-xl"
-                style={{ background: 'var(--bg-hover)', color: showOverflow ? 'var(--text-primary)' : 'var(--text-muted)' }}
-                title="More operations"
-              >
-                <MoreHorizontal size={12} />
-              </button>
-              {showOverflow && (
-                <>
-                  <div className="fixed inset-0 z-10" onClick={() => setShowOverflow(false)} />
-                  <div
-                    className="absolute right-0 bottom-full mb-1 z-20 flex flex-col gap-0.5 rounded-xl p-1.5 min-w-[200px]"
-                    style={{ background: 'var(--bg-panel)', border: '1px solid var(--border)', boxShadow: '0 4px 16px rgba(0,0,0,0.25)' }}
-                  >
-                    <label
-                      className="flex items-center gap-1.5 text-[9px] px-2 py-1.5 rounded-lg cursor-pointer select-none"
-                      style={{ color: forcePush ? '#f87171' : 'var(--text-muted)' }}
-                    >
-                      <input type="checkbox" checked={forcePush} onChange={e => setForcePush(e.target.checked)} className="h-3 w-3" />
-                      Force push (overwrite the remote)
-                    </label>
-                    <button
-                      onClick={() => { setShowOverflow(false); setGitModal(true); }}
-                      className="flex items-center gap-1.5 text-[10px] px-2 py-1.5 rounded-lg text-left hover:bg-[var(--bg-hover)]"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      <Settings size={10} /> Adopt / reconnect
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
+            {promoStatus && (
+              <p className="text-[9px] text-center" style={{ color: promoStatus.type === 'ok' ? '#4ade80' : '#f87171' }}>
+                {promoStatus.msg}
+              </p>
+            )}
           </div>
-          {opStatus && (
-            <p className="text-[9px] px-1" style={{ color: opStatus.type === 'ok' ? '#4ade80' : '#f87171' }}>
-              {opStatus.msg}
-            </p>
-          )}
-        </div>
-      )}
+        )}
+      </div>
 
       {releaseModal && <ReleaseTagModal key={roomId} roomId={roomId} token={token} onClose={() => setReleaseModal(false)} />}
       {renameModal && (

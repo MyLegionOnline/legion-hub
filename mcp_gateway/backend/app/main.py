@@ -24,6 +24,7 @@ from app.quota import verify_call_credits
 from app.schemas import (
     DiscoveryRequest,
     DiscoveryResponse,
+    ExecuteContext,
     ExecuteRequest,
     McpCustomConfig,
     McpError,
@@ -178,13 +179,7 @@ def _endpoint_config(
         token = upstream_authorization_value if auth_mode in {"bearer", "oauth"} else None
     else:
         endpoint = item.get("internal_endpoint")
-        token = None
-        if item.get("slug") == "mcp-searxng":
-            token = config.MCP_SEARXNG_AUTH_TOKEN or None
-        elif item.get("slug") == "mcp-vision":
-            token = config.MCP_VISION_AUTH_TOKEN or None
-        elif item.get("slug") == VPS_MCP_SLUG:
-            token = config.MCP_VPS_AUTH_TOKEN or None
+        token = _catalog_token(item)
     endpoint = _validate_endpoint(endpoint, reject_query=custom_config is not None)
     if custom_config is not None and not trusted_runtime:
         _validate_public_endpoint(endpoint)
@@ -216,14 +211,17 @@ async def prometheus_metrics() -> PlainTextResponse:
 
 
 def _catalog_token(item: dict[str, Any]) -> str | None:
-    # Mirrors _endpoint_config(): the pilot's single shared instance keeps its
-    # bearer token in Gateway config, never in the Market catalog record.
-    if item.get("slug") == "mcp-searxng":
+    # Our shared internal MCP servers keep their bearer token in Gateway
+    # config, never in the Market catalog record.
+    slug = item.get("slug")
+    if slug == "mcp-searxng":
         return config.MCP_SEARXNG_AUTH_TOKEN or None
-    if item.get("slug") == "mcp-vision":
+    if slug == "mcp-vision":
         return config.MCP_VISION_AUTH_TOKEN or None
-    if item.get("slug") == VPS_MCP_SLUG:
+    if slug == VPS_MCP_SLUG:
         return config.MCP_VPS_AUTH_TOKEN or None
+    if slug == "mcp-telegram":
+        return config.MCP_TELEGRAM_AUTH_TOKEN or None
     return None
 
 
@@ -689,6 +687,28 @@ def _mcp_result(response: Any) -> Any:
 _SETTLE_CODES = {"mcp_rpc_error"}
 
 
+def _tenant_meta(user_id: str, room_id: str | None, account_id: str | None,
+                 context: ExecuteContext | None) -> dict[str, str]:
+    """The ``_meta`` of a call to a tenant-aware MCP (a stateless one gets none).
+
+    ``account_id`` is the Legion account: named by our Hub in
+    ``X-Legion-Account-Id`` (service token only), or the account of a
+    self-hosted Hub's key — never a value the caller puts in the body. The
+    room and pipeline names come from the Hub
+    (internal design notes, stage 4)."""
+    meta = {"user_id": user_id}
+    if room_id:
+        meta["room_id"] = room_id
+    if account_id:
+        meta["account_id"] = account_id
+    if context is not None:
+        if context.room_name:
+            meta["room_name"] = context.room_name
+        if context.pipeline_name:
+            meta["pipeline_name"] = context.pipeline_name
+    return meta
+
+
 async def _execute_for_account(body: ExecuteRequest, caller: Caller, room_id: str | None,
                                correlation_id: str) -> Any:
     """``/v1/execute`` for a self-hosted Hub: paid from the central wallet
@@ -706,9 +726,7 @@ async def _execute_for_account(body: ExecuteRequest, caller: Caller, room_id: st
         market_slug=item.get("slug") or body.market_slug, tool=body.tool,
     )
     reserved = bool(reservation.get("reserved"))
-    meta = {"user_id": caller.tenant_id()}
-    if room_id:
-        meta["room_id"] = room_id
+    meta = _tenant_meta(caller.tenant_id(), room_id, caller.account_id, body.context)
     upstream_timeout = _upstream_timeout_sec(item.get("slug"), body.tool, body.arguments)
     try:
         response = await McpHttpClient(endpoint, token=token, timeout_sec=upstream_timeout).call(
@@ -776,9 +794,7 @@ async def execute(
         market_slug=body.market_slug,
         tool=body.tool,
     )
-    meta = {"user_id": user_id}
-    if room_id:
-        meta["room_id"] = room_id
+    meta = _tenant_meta(user_id, room_id, request.headers.get(server_terms.ACCOUNT_HEADER) or None, body.context)
     upstream_timeout = _upstream_timeout_sec(item.get("slug"), body.tool, body.arguments)
     response = await McpHttpClient(endpoint, token=token, timeout_sec=upstream_timeout).call(
         body.tool,

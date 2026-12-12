@@ -744,11 +744,20 @@ class BashTool(Tool):
         rid = str(ctx.room_id)
 
         gen_before = await self._safe_generation(wsd, rid)
+        install = _is_install_command(cmd)
+        # internal design notes E5: in a task, the refs the
+        # agent must not move are snapshotted around the command and rolled back
+        # if it moved them. Installs run outside the room lock, beside other
+        # commands, and are not guarded.
+        from app.core import ref_guard
+
+        guard = None if install else await ref_guard.prepare_task_ref_guard(ctx)
 
         # Up to 120 s in the container (installs: longer); the WorkspaceExec row
         # is written after.
         await release_tool_db(ctx, reason="bash/exec")
-        install = _is_install_command(cmd)
+        timeout_msg: str | None = None
+        restored = None
         # An install can hold the exec for minutes. The room lock would then
         # freeze every other agent's bash in this workspace for that long, so
         # installs run outside it (background processes already do). Time spent
@@ -758,6 +767,7 @@ class BashTool(Tool):
             contextlib.nullcontext() if install else _ws_lock(rid),
             run_clock.accruing(ctx.task_id) if install else contextlib.nullcontext(),
         ):
+            await ref_guard.snapshot(guard)
             t0 = time.monotonic()
             try:
                 with track_room_secrets(resolved_secrets):
@@ -783,7 +793,16 @@ class BashTool(Tool):
                     )
                 if not ws.network_enabled:
                     msg += _NO_NETWORK_HINT
-                return msg
+                timeout_msg = msg
+            finally:
+                restored = await ref_guard.restore(guard)
+
+        guard_note = ""
+        if restored is not None and guard is not None:
+            await ref_guard.report(ctx, guard, restored)
+            guard_note = "\n" + ref_guard.agent_note(guard, restored)
+        if timeout_msg is not None:
+            return timeout_msg + guard_note
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         exit_code = result.get("exit_code", -1)
@@ -855,12 +874,12 @@ class BashTool(Tool):
                     f"[Full output ({len(raw)} chars) saved to /workspace/.legion/logs/{exec_id}.log]\n"
                     f"[Showing last 100 lines:]\n{tail}\n"
                     f"[Use read_file(path='.legion/logs/{exec_id}.log') to read the full output.]"
-                    f"{observation_ref}"
+                    f"{observation_ref}{guard_note}"
                 )
             except Exception:
                 pass  # fall through to normal truncation
 
-        return _truncate(raw) + observation_ref
+        return _truncate(raw) + observation_ref + guard_note
 
     @staticmethod
     async def _safe_generation(wsd, rid: str):

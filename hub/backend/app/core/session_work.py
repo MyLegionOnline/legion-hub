@@ -693,7 +693,8 @@ async def _merge_without_gate(room, task, db) -> dict[str, Any]:
         "merge_commit": None, "state": task.state,
     }
     try:
-        merged = await merge_task_branch(room_id, task, db)
+        # The room opted out of checks per merge — not even on the merge result (E6).
+        merged = await merge_task_branch(room_id, task, db, run_checks=False)
     except Exception as exc:
         logger.warning("session_work: branch_only merge failed for task %s: %s", task.id, exc)
         merged = {"ok": False}

@@ -91,3 +91,31 @@ async def test_a_key_paid_call_names_no_account_and_gets_the_same_refusal(centra
         result = await execute_mcp_tool(_binding(), uuid.uuid4(), uuid.uuid4(), {})
     lookup.assert_not_awaited()
     assert result.startswith("Error: [server_terms_required]") and URL in result
+
+
+LINK_URL = "https://market.example/server-terms/telegram"
+LINK_REFUSAL = {"code": "telegram_link_required", "link": "telegram", "url": LINK_URL,
+                "message": f"Link a Telegram chat for this server at {LINK_URL} before it can be used"}
+
+
+@pytest.mark.asyncio
+async def test_a_missing_telegram_link_tells_the_agent_where_to_link(hub_wallet):
+    with (
+        patch("app.core.mcp_gateway._legion_account_id", new_callable=AsyncMock, return_value="acct-1"),
+        patch("app.core.mcp_gateway._gateway_post", new_callable=AsyncMock,
+              side_effect=_status_error(403, LINK_REFUSAL)),
+    ):
+        result = await execute_mcp_tool(_binding(), uuid.uuid4(), uuid.uuid4(), {})
+    assert result.startswith("Error: [telegram_link_required]") and LINK_URL in result
+    assert "Do not retry" in result
+
+
+@pytest.mark.asyncio
+async def test_another_403_is_not_passed_off_as_a_market_refusal(hub_wallet):
+    with (
+        patch("app.core.mcp_gateway._legion_account_id", new_callable=AsyncMock, return_value="acct-1"),
+        patch("app.core.mcp_gateway._gateway_post", new_callable=AsyncMock,
+              side_effect=_status_error(403, {"code": "forbidden", "message": "no"})),
+    ):
+        result = await execute_mcp_tool(_binding(), uuid.uuid4(), uuid.uuid4(), {})
+    assert result == "Error: MCP Gateway rejected the call"

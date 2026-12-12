@@ -252,6 +252,14 @@ class Task(SQLModel, table=True):
         default=None,
         sa_column=Column("divergence_state", String, nullable=True),
     )
+    # internal design notes E6 — what the open divergence is:
+    # NULL / "conflict" — git cannot merge the branch textually; "checks_failed"
+    # — it merges, but the room's checks fail on the merge result (the review
+    # reads the failure from the latest ``MERGE_CHECKS_FAILED`` event).
+    divergence_kind: Optional[str] = Field(
+        default=None,
+        sa_column=Column("divergence_kind", String, nullable=True),
+    )
     # internal design notes E1: the task's own git worktree, as
     # the room container sees it (``/workspace/.legion/wt/<task8>``). NULL — the
     # task works in the room's shared tree (every task started before the

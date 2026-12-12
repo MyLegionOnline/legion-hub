@@ -261,10 +261,13 @@ async function openRoom(page) {
 }
 
 // Expand a branch node in the tree by clicking its chevron toggle (clicking the
-// row itself only fires onShowDiff).
+// row itself only fires onShowDiff). The working branch starts expanded
+// (branch_hygiene_plan E8), so an open node is left as it is.
 async function expandBranch(page, hasText) {
   const row = page.getByTestId('git-branch-row').filter({ hasText }).first();
-  await row.locator('button').first().click();
+  const toggle = row.getByTestId('git-branch-toggle');
+  await expect(toggle).toBeVisible();
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
 }
 
 // ── Tests: chat cards (gitflow-review-card) — unchanged from Stage 3/8 ───────
@@ -354,7 +357,7 @@ test('promotion card picks up CI going green over the socket without a reload', 
 
 // ── Tests: GitPanel — new surfaces from Stage 4–6 ───────────────────────────
 
-test('GitPanel offers Publish to main when dev has pending commits', async ({ page }) => {
+test('GitPanel offers Merge dev to main when dev has pending commits', async ({ page }) => {
   const gs = makeGitState({ devAhead: 3 });
   const state = await installHarness(page, { gitState: gs });
   await openRoom(page);

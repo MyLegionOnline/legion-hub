@@ -85,6 +85,14 @@ const messages = {
     join: 'Start when',
     joinAll: 'all of them succeeded',
     joinAny: 'any of them succeeded',
+    when: 'Run only when',
+    whenPlaceholder: 'always (no condition)',
+    whenHint: 'A condition on the run input or an earlier step\'s output, without {{ }}: nodes.check.output.ok, not nodes.check.output.ok, nodes.check.output.status == "down", count(nodes.fix) != 0. When it is false the step is not taken, and the steps after it start without it.',
+    whenRefsHint: 'Insert:',
+    whenNoBraces: 'Write the condition without {{ }}, e.g. nodes.check.output.ok',
+    whenTooLong: 'The condition is too long (500 characters at most)',
+    whenBadge: 'only when {when}',
+    proposalConditions: 'Conditional steps',
     outputSchema: 'Output',
     outputHint: 'The step is done when its output matches these fields. Later steps read it as {{nodes.key.output.field}}.',
     noOutput: 'No output (the step only changes files)',
@@ -163,6 +171,8 @@ const messages = {
     status_failed: 'Failed',
     status_cancelled: 'Cancelled',
     status_skipped: 'Nothing to do',
+    notTaken: 'not taken',
+    notTakenReason: 'its condition was false',
 
     // import / export
     importTitle: 'Import a pipeline',

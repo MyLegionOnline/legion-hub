@@ -12,7 +12,9 @@ and dependency cascade (E0); this module only adds what a template knows:
 * **Materialization**: a node's tasks are written as soon as every node it
   depends on has tasks, so the board shows the graph ahead of time; a group
   fed by a node's output waits for that output; ``join: any_success`` waits
-  until its predecessors settle.
+  until its predecessors settle; a node with ``when`` waits until the node
+  its condition reads has settled, then runs or is ``not_taken``
+  (internal design notes E1).
 * **Rendering**: a node's Inputs block is filled when it is about to run
   (:func:`prepare_pipeline_task`), not when its task is written.
 * **Status** derived from the tasks; run and node timeouts; node ``retries``
@@ -42,6 +44,7 @@ from app.core.pipelines.render import (
     InputsTooLarge,
     RenderContext,
     render_prompt,
+    resolve_value,
 )
 from app.models.pipeline import (
     RUN_ACTIVE_STATUSES,
@@ -75,6 +78,7 @@ NODE_EMPTY = "empty"                # a group with no elements — done, nothing
 NODE_SKIPPED = "skipped"            # will not run: an upstream node did not finish
 NODE_FAILED = "failed"              # could not be expanded (too many elements …)
 NODE_CANCELLED = "cancelled"        # the run was cancelled before its tasks existed
+NODE_NOT_TAKEN = "not_taken"        # its ``when`` was false — done, transparent to dependents
 
 # Task.stop_reason values set here.
 STOP_REASON_QUOTA = "quota"
@@ -82,6 +86,9 @@ STOP_REASON_NODE_TIMEOUT = "node_timeout"
 STOP_REASON_RUN_TIMEOUT = "run_timeout"
 STOP_REASON_RUN_CANCELLED = "pipeline_cancelled"
 STOP_REASON_APPROVAL_TIMEOUT = "approval_timeout"
+# A group child whose ``when`` was false for its copy: the task is closed as
+# COMPLETED with no output, so the copy's later nodes go on (R1).
+STOP_REASON_NOT_TAKEN = "not_taken"
 # A failed node with one of these is not retried by the node's ``retries``.
 _NO_NODE_RETRY = frozenset({
     STOP_REASON_QUOTA, STOP_REASON_INPUTS_TOO_LARGE, STOP_REASON_RUN_TIMEOUT,
@@ -146,6 +153,11 @@ def _dig(value: Any, path: Iterable[str]) -> Any:
 def task_succeeded(task: Task) -> bool:
     # APPROVED: a checkpoint approved before approvals landed in COMPLETED.
     return task.state in _SUCCESS_STATES
+
+
+def task_not_taken(task: Task) -> bool:
+    """A group child closed because its ``when`` was false for its copy."""
+    return task.stop_reason == STOP_REASON_NOT_TAKEN and task_succeeded(task)
 
 
 def _retries_left(task: Task, node: dict | None) -> bool:
@@ -497,8 +509,15 @@ def _set_node(state: dict, key: str, status: str, **extra: Any) -> None:
 
 def _resolve_dep_tasks(
     key: str, nodes: dict[str, dict], state: dict, tasks: list[Task],
+    *, through_not_taken: bool = True,
 ) -> tuple[list[Task], bool]:
-    """Tasks a node depending on *key* waits for, and whether *key* will never finish."""
+    """Tasks a node depending on *key* waits for, and whether *key* will never finish.
+
+    An empty group and a ``not_taken`` node are transparent: their dependents
+    wait on what they depend on (R1). ``through_not_taken=False`` (for
+    ``join: any_success``) makes a ``not_taken`` node contribute nothing — it
+    is neither a success nor a failure.
+    """
     entry = (state.get("nodes") or {}).get(key, {})
     status = entry.get("status", NODE_PENDING)
     node = nodes[key]
@@ -507,15 +526,50 @@ def _resolve_dep_tasks(
             child_keys = {c["key"] for c in node.get("nodes") or []}
             return [t for t in _effective(tasks) if t.pipeline_node_key in child_keys], False
         return _tasks_for(tasks, key), False
-    if status == NODE_EMPTY:
+    if status == NODE_NOT_TAKEN and not through_not_taken:
+        return [], False
+    if status in (NODE_EMPTY, NODE_NOT_TAKEN):
         out: list[Task] = []
         bad = False
         for d in node.get("depends_on") or []:
-            more, b = _resolve_dep_tasks(d, nodes, state, tasks)
+            more, b = _resolve_dep_tasks(d, nodes, state, tasks,
+                                         through_not_taken=through_not_taken)
             out.extend(more)
             bad = bad or b
         return out, bad
     return [], True
+
+
+def _when_sources(
+    expr: pspec.WhenExpr, nodes: dict[str, dict], state: dict, tasks: list[Task], spec: dict,
+) -> tuple[str, Optional[str]]:
+    """``("ready" | "wait" | "skip", reason)`` for the node a top-level ``when`` reads."""
+    ref = expr.ref
+    if ref.kind not in ("node", "group", "projection", "count"):
+        return "ready", None  # input: known from the start
+    key = ref.key or ""
+    status = (state.get("nodes") or {}).get(key, {}).get("status", NODE_PENDING)
+    if status in (NODE_NOT_TAKEN, NODE_EMPTY):
+        return "ready", None
+    if status == NODE_PENDING:
+        return "wait", None
+    if status != NODE_MATERIALIZED:
+        return "skip", f"{key} did not finish"
+    source = nodes.get(key) or {}
+    if source.get("type") == pspec.NODE_GROUP:
+        child_keys = {c["key"] for c in source.get("nodes") or []}
+        watched = [t for t in _effective(tasks) if t.pipeline_node_key in child_keys]
+    else:
+        latest = _latest(_tasks_for(tasks, key))
+        if latest is None:
+            return "wait", None
+        watched = [latest]
+    if any(not task_settled(t, pspec.find_node(spec, t.pipeline_node_key or "")[0])
+           for t in watched):
+        return "wait", None
+    if any(not task_succeeded(t) for t in watched):
+        return "skip", f"{key} did not finish"
+    return "ready", None
 
 
 def _group_items(
@@ -619,25 +673,47 @@ async def _materialize(run: PipelineRun, spec: dict, tasks: list[Task], db: Asyn
             deps = deps_map[key]
             if any(state["nodes"][d]["status"] == NODE_PENDING for d in deps):
                 continue
+            any_success = node.get("join") == pspec.JOIN_ANY_SUCCESS and bool(deps)
             dep_tasks: list[Task] = []
             dep_dead = False
             for d in deps:
-                more, dead = _resolve_dep_tasks(d, nodes, state, tasks + created)
+                more, dead = _resolve_dep_tasks(d, nodes, state, tasks + created,
+                                                through_not_taken=not any_success)
                 dep_tasks.extend(more)
                 dep_dead = dep_dead or dead
-            if node.get("join") == pspec.JOIN_ANY_SUCCESS and deps:
-                if any(not task_settled(t, None) for t in dep_tasks):
+            if any_success:
+                # A not-taken predecessor is neither a success nor a failure (R1).
+                real = [t for t in dep_tasks if not task_not_taken(t)]
+                had_not_taken = len(real) < len(dep_tasks) or any(
+                    state["nodes"][d]["status"] == NODE_NOT_TAKEN for d in deps
+                )
+                if any(not task_settled(t, None) for t in real):
                     continue  # wait until every predecessor settles
-                ok = [t for t in dep_tasks if task_succeeded(t)]
-                if not ok:
+                ok = [t for t in real if task_succeeded(t)]
+                if not ok and (real or not had_not_taken):
                     _set_node(state, key, NODE_SKIPPED, reason="no upstream node succeeded")
                     progress = True
                     continue
-                dep_tasks = ok
+                dep_tasks = ok  # every predecessor not taken: run with no inputs from them
             elif dep_dead:
                 _set_node(state, key, NODE_SKIPPED, reason="an upstream node did not finish")
                 progress = True
                 continue
+            if node.get("when"):
+                expr = pspec.parse_when(node["when"])
+                if isinstance(expr, pspec.WhenExpr):
+                    verdict, why = _when_sources(expr, nodes, state, tasks + created, spec)
+                    if verdict == "wait":
+                        continue
+                    if verdict == "skip":
+                        _set_node(state, key, NODE_SKIPPED, reason=why)
+                        progress = True
+                        continue
+                    ctx = _context(run, spec, tasks + created, state=state)
+                    if not pspec.eval_when(expr, lambda r: resolve_value(r, ctx)):
+                        _set_node(state, key, NODE_NOT_TAKEN, reason=f"when {expr.text} was false")
+                        progress = True
+                        continue
             dep_ids = [str(t.id) for t in dep_tasks]
 
             triples: list[tuple[str | None, list[str], Task]] = []
@@ -686,20 +762,30 @@ async def _materialize(run: PipelineRun, spec: dict, tasks: list[Task], db: Asyn
 # ---------------------------------------------------------------------------
 
 
-async def _render_context(task: Task, run: PipelineRun, spec: dict, db: AsyncSession) -> RenderContext:
-    tasks = await run_tasks(run.id, db)
-    node, group = pspec.find_node(spec, task.pipeline_node_key or "")
+def _context(
+    run: PipelineRun, spec: dict, tasks: list[Task], *,
+    group: Optional[dict] = None, item_index: Optional[int] = None,
+    state: Optional[dict] = None,
+) -> RenderContext:
+    """Where references read from: a top-level node, or one copy of a group child."""
+    nodes_state = ((state if state is not None else run.state) or {}).get("nodes") or {}
     sibling_keys = {c["key"] for c in (group or {}).get("nodes") or []}
     item = None
-    if group is not None and task.pipeline_item_index is not None:
+    if group is not None and item_index is not None:
         verdict, items = _group_items(run, group, tasks, spec)
-        if verdict == "ok" and task.pipeline_item_index < len(items):
-            item = items[task.pipeline_item_index]
+        if verdict == "ok" and item_index < len(items):
+            item = items[item_index]
 
     def node_output(key: str) -> Any:
-        index = task.pipeline_item_index if key in sibling_keys else None
+        index = item_index if key in sibling_keys else None
         t = _latest(_tasks_for(tasks, key, index))
         return t.output if t is not None and task_succeeded(t) else None
+
+    def not_taken(key: str) -> bool:
+        if key in sibling_keys:
+            t = _latest(_tasks_for(tasks, key, item_index))
+            return t is not None and task_not_taken(t)
+        return (nodes_state.get(key) or {}).get("status") == NODE_NOT_TAKEN
 
     def group_outputs(gkey: str) -> list:
         gnode = pspec.top_nodes(spec).get(gkey) or {}
@@ -714,15 +800,64 @@ async def _render_context(task: Task, run: PipelineRun, spec: dict, db: AsyncSes
     return RenderContext(
         run_input=run.input,
         item=item,
-        item_index=task.pipeline_item_index,
+        item_index=item_index,
         in_group=group is not None,
         node_output=node_output,
         group_outputs=group_outputs,
+        not_taken=not_taken,
     )
+
+
+async def _render_context(task: Task, run: PipelineRun, spec: dict, db: AsyncSession) -> RenderContext:
+    tasks = await run_tasks(run.id, db)
+    _node, group = pspec.find_node(spec, task.pipeline_node_key or "")
+    return _context(run, spec, tasks, group=group, item_index=task.pipeline_item_index)
+
+
+async def _close_not_taken(task: Task, node: dict, db: AsyncSession) -> None:
+    """A group child whose ``when`` is false for its copy: done, no output, no work.
+
+    The copy's later nodes go on (R1): the task is COMPLETED, so its
+    dependents unblock as after any finished predecessor.
+    """
+    from app.core.events import emit_event
+    from app.core.task_deps import publish_unblocked_tasks, try_unblock_tasks
+
+    prev = task.state
+    note = f"Not taken: its condition (when {node.get('when')}) was false for this copy."
+    task.state = TaskState.COMPLETED
+    task.output = None
+    task.stop_reason = STOP_REASON_NOT_TAKEN
+    task.description = f"{task.description or ''}\n\n{note}".strip()
+    if task.checkpoint_kind:
+        payload = dict(task.checkpoint_payload or {})
+        payload["prompt"] = task.description
+        task.checkpoint_payload = payload
+    task.pipeline_rendered_at = _now()
+    task.updated_at = datetime.utcnow()
+    db.add(task)
+    await db.commit()
+    await emit_event(
+        room_id=task.room_id,
+        event_type="TASK_STATE_CHANGED",
+        content=f'Task "{task.title}" was not taken: its condition was false.',
+        db=db,
+        task_id=task.id,
+        metadata={"task_title": task.title, "prev_state": prev.value,
+                  "task_state": TaskState.COMPLETED.value,
+                  "stop_reason": STOP_REASON_NOT_TAKEN},
+    )
+    ready = await try_unblock_tasks(task.id, db)
+    await db.commit()
+    await publish_unblocked_tasks(ready, task.room_id, db, source="pipeline_not_taken",
+                                  unblocked_by=task.id, predecessor_title=task.title)
 
 
 async def prepare_pipeline_task(task: Task, db: AsyncSession) -> bool:
     """Fill a node task's Inputs block before it runs; False if it cannot run.
+
+    False also when a group child's ``when`` is false for its copy: the task
+    is then closed as not taken (``stop_reason`` ``not_taken``).
 
     Called right before a pipeline task is dispatched (or, for an approval,
     before its card is shown). Idempotent. Over ``inputs_token_limit`` the
@@ -734,7 +869,7 @@ async def prepare_pipeline_task(task: Task, db: AsyncSession) -> bool:
     if run is None:
         return True
     spec = await run_spec(run, db)
-    node, _group = pspec.find_node(spec, task.pipeline_node_key or "")
+    node, group = pspec.find_node(spec, task.pipeline_node_key or "")
     if node is None:
         task.pipeline_rendered_at = _now()
         db.add(task)
@@ -742,6 +877,15 @@ async def prepare_pipeline_task(task: Task, db: AsyncSession) -> bool:
         return True
     limit = int(pspec.settings_of(spec).get("inputs_token_limit") or 30_000)
     ctx = await _render_context(task, run, spec, db)
+    if group is not None and node.get("when"):
+        # A top-level condition was settled before the node got its task; a
+        # group child's is read per copy, now that its predecessors finished.
+        expr = pspec.parse_when(node["when"])
+        if isinstance(expr, pspec.WhenExpr) and not pspec.eval_when(
+            expr, lambda r: resolve_value(r, ctx),
+        ):
+            await _close_not_taken(task, node, db)
+            return False
     try:
         description = render_prompt(node.get("prompt") or "", ctx, token_limit=limit)
     except InputsTooLarge as exc:

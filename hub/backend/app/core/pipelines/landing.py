@@ -296,6 +296,7 @@ async def _stamp_task_merges(run: PipelineRun, sha: Optional[str], db: AsyncSess
             select(Task).where(Task.pipeline_run_id == run.id, Task.state == TaskState.COMPLETED)
         )
     ).scalars().all()
+    rows = [t for t in rows if t.stop_reason != "not_taken"]  # no work, no commit
     for t in rows:
         t.merge_commit = sha
         db.add(t)

@@ -33,10 +33,13 @@ def test_reviewing_chatmaster_never_gets_pipeline_tools():
     assert not PIPELINE_TOOL_NAMES & stripped
 
 
-def test_chatmaster_dialogue_defers_only_the_pipeline_tools():
+def test_chatmaster_dialogue_defers_only_the_pipeline_and_git_tools():
+    from app.core.tools._git_branches import GIT_TOOL_NAMES
+
     allowed = [t.name for t in REGISTRY.tools_for("cm")]
     offer = cm_dialogue_offer(REGISTRY, allowed)
-    assert offer is not None and offer.deferred == PIPELINE_TOOL_NAMES
+    # internal design notes E4 adds the git branch tools.
+    assert offer is not None and offer.deferred == PIPELINE_TOOL_NAMES | GIT_TOOL_NAMES
 
     schemas = offer.offered(REGISTRY.ant_schemas_for("cm", allowed), "anthropic")
     names = [s["name"] for s in schemas]
@@ -90,7 +93,7 @@ def _skill_specs() -> list[dict]:
 
 def test_skill_examples_pass_the_validator():
     specs = _skill_specs()
-    assert len(specs) == 3
+    assert len(specs) == 4
     for spec in specs:
         result = validate_spec(spec)
         assert result.ok, result.errors
@@ -124,3 +127,62 @@ async def test_validate_tool_reports_errors_by_path():
 
     assert (await tool.execute(ctx, {"spec": "{not json"})).startswith("Error: spec is not valid JSON")
     assert (await tool.execute(ctx, {})).startswith("Error: pass spec")
+
+
+# internal design notes E2 -------------------------
+
+WHEN_SPEC = {
+    "roles": {"ops": {}},
+    "nodes": [
+        {"key": "check", "type": "agent", "role": "ops", "prompt": "Check",
+         "output_schema": {"type": "object", "required": ["ok"],
+                           "properties": {"ok": {"type": "boolean"},
+                                          "items": {"type": "array", "items": {"type": "string"}}}}},
+        {"key": "notify", "type": "agent", "role": "ops", "when": "nodes.check.output.ok",
+         "prompt": "All is well"},
+        {"key": "fix", "type": "group", "for_each": "nodes.check.output.items",
+         "when": "not nodes.check.output.ok",
+         "nodes": [{"key": "one", "type": "agent", "role": "ops", "when": 'item != "skip"',
+                    "prompt": "Fix {{item}}"}]},
+    ],
+}
+
+
+def test_skill_documents_when():
+    text = (bundled_skills.BUILTIN_SKILLS_DIR / SKILL / "SKILL.md").read_text(encoding="utf-8")
+    assert "### Conditions (`when`)" in text
+    assert "two branches are two steps with opposite conditions" in text
+    whens = [n for spec in _skill_specs() for n in spec["nodes"] if n.get("when")]
+    assert {n["when"] for n in whens} == {"nodes.check.output.ok", "not nodes.check.output.ok"}
+
+
+def test_node_conditions_lists_top_level_and_group_children():
+    from app.core.pipelines.proposals import node_conditions
+
+    assert node_conditions(WHEN_SPEC) == [
+        {"node": "notify", "when": "nodes.check.output.ok"},
+        {"node": "fix", "when": "not nodes.check.output.ok"},
+        {"node": "fix.one", "when": 'item != "skip"'},
+    ]
+    assert node_conditions({"nodes": [{"key": "a", "when": "  "}]}) == []
+    assert node_conditions(None) == [] and node_conditions({"nodes": "x"}) == []
+
+
+@pytest.mark.asyncio
+async def test_validate_tool_shows_conditions_and_when_errors():
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    tool = REGISTRY.get("pipeline_validate")
+    ctx = SimpleNamespace(room_id=uuid4(), session_id=uuid4(), db=None)
+    text = await tool.execute(ctx, {"spec": WHEN_SPEC})
+    assert text.startswith("The spec is valid."), text
+    assert "Conditional steps (not taken when false):" in text
+    assert "notify runs only when nodes.check.output.ok" in text
+    assert 'fix.one runs only when item != "skip"' in text
+
+    bad = json.loads(json.dumps(WHEN_SPEC))
+    bad["nodes"][1]["when"] = 'nodes.check.output.ok == "true"'
+    text = await tool.execute(ctx, {"spec": bad})
+    assert text.startswith("Error: the spec is not valid")
+    assert "nodes[1].when:" in text and "without quotes" in text

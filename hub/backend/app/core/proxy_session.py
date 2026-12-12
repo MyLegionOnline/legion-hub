@@ -7068,6 +7068,10 @@ async def prepare_task_dispatch(
         from app.core.pipelines.runs import prepare_pipeline_task
 
         if not await prepare_pipeline_task(task, db):
+            if task.stop_reason == "not_taken":
+                raise TaskDispatchPreflightError(
+                    "pipeline_not_taken", "the pipeline node's when condition is false",
+                )
             raise TaskDispatchPreflightError(
                 "inputs_too_large", "the pipeline node's Inputs are over the template limit",
             )

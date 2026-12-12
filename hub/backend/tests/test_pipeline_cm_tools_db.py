@@ -167,3 +167,42 @@ async def test_dismiss_and_role_binding_on_save(db, client):  # noqa: F811
 
     res = await client.post(f"{base}/pipelines/proposals/{uuid.uuid4()}/save", json={})
     assert res.status_code == 404
+
+
+async def test_conditional_spec_is_proposed_and_saved(db, client):  # noqa: F811
+    """internal design notes E2."""
+    ctx = _ctx(db, client)
+    base = client.room
+    spec = {
+        "roles": {"dev": {}},
+        "nodes": [
+            {"key": "check", "type": "agent", "role": "dev", "prompt": "Check",
+             "output_schema": {"type": "object", "required": ["ok"],
+                               "properties": {"ok": {"type": "boolean"}}}},
+            {"key": "notify", "type": "agent", "role": "dev", "when": "nodes.check.output.ok",
+             "prompt": "Notify"},
+            {"key": "repair", "type": "agent", "role": "dev", "when": "not nodes.check.output.ok",
+             "prompt": "Repair"},
+        ],
+    }
+    text = await _tool("pipeline_propose", ctx, name="Watch", spec=spec, roles={"dev": "a"})
+    assert "card for 'Watch' is in the chat" in text, text
+    assert "repair runs only when not nodes.check.output.ok" in text
+    msg = await _last_proposal(db, ctx.room_id)
+    md = msg.event_metadata
+    assert md["conditions"] == [
+        {"node": "notify", "when": "nodes.check.output.ok"},
+        {"node": "repair", "when": "not nodes.check.output.ok"},
+    ]
+    # The condition made check a dependency in the normalized spec.
+    by_key = {n["key"]: n for n in md["spec"]["nodes"]}
+    assert by_key["repair"]["depends_on"] == ["check"]
+
+    res = await client.post(f"{base}/pipelines/proposals/{msg.id}/save", json={})
+    assert res.status_code == 200, res.text
+    saved = {n["key"]: n for n in res.json()["spec"]["nodes"]}
+    assert saved["notify"]["when"] == "nodes.check.output.ok"
+    assert saved["repair"]["when"] == "not nodes.check.output.ok"
+
+    text = await _tool("pipeline_get", ctx, pipeline="Watch")
+    assert "notify runs only when nodes.check.output.ok" in text

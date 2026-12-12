@@ -13,6 +13,7 @@ import { PipelineEventCard, PIPELINE_CARD_EVENTS } from './PipelineCards';
 import { startMcpOAuthPopup } from '../api/mcp';
 import { ConfirmDialog } from './ConfirmDialog';
 import { RemoteDivergenceCard } from './RemoteDivergenceCard';
+import { BranchRepairCard } from './BranchRepairCard';
 import { isPullConflictCard, pullConflictPushHint } from '../lib/remoteDivergence';
 import { useGitState } from '../context/GitStateContext';
 // Message senders, typing indicators and status chips identify an agent by
@@ -1447,11 +1448,48 @@ const DIVERGENCE_OPTIONS = [
     warn: 'The branch will go to a backup tag and out of active development; the task will be cancelled.' },
 ];
 
+// branch_hygiene_plan E3 — what each option does to a goal branch.
+const GOAL_DIVERGENCE_WARN = {
+  take_branch: 'The goal branch wins every conflicting hunk; the goal is merged and completed.',
+  rework: 'The goal branch goes to a backup tag; a merge task cut from the working branch resolves the conflicts, then the goal completes.',
+  delete_branch: 'The goal branch goes to a backup tag together with its merged task branches.',
+};
+
+// branch_hygiene_plan E6 — the branch merges, the checks fail on the result:
+// "take the branch" merges it without the checks.
+const CHECKS_FAILED_OPTIONS = {
+  take_branch: {
+    label: 'Merge anyway, without the checks',
+    warn: 'The branch is merged although the checks fail on the result; the base stays broken until someone fixes it.',
+  },
+};
+
+// The line a merge event gets about the checks on the merge result (E6, R5).
+function mergeChecksNote(mergeChecks) {
+  const status = mergeChecks?.status;
+  if (status === 'passed') return mergeChecks.cached ? 'checks passed on the merge result (already checked)' : 'checks passed on the merge result';
+  if (status === 'not_declared') return 'checks not declared — merged without them';
+  if (status === 'forced') return 'merged without the checks (forced)';
+  if (status === 'unavailable') return 'the checks on the merge result did not run';
+  return null;
+}
+
+// The card a DIVERGENCE_REVIEW / DIVERGENCE_RESOLVED belongs to: a task, or a goal (E3).
+function divergenceKey(taskId, metadata) {
+  if (metadata?.subject === 'goal' && metadata?.goal_id) return `goal:${metadata.goal_id}`;
+  return taskId ? String(taskId) : null;
+}
+
 function DivergenceReviewCard({ msg, token, roomId, onDone }) {
   const md = msg.metadata || {};
   const analysis = md.analysis || {};
   const report = md.report || {};
   const taskId = md.task_id;
+  // branch_hygiene_plan E3 — the same card for a goal branch → working branch conflict.
+  const isGoal = md.subject === 'goal' && md.goal_id;
+  const subjectPath = isGoal ? `goals/${md.goal_id}` : `tasks/${taskId}`;
+  const subjectId = isGoal ? md.goal_id : taskId;
+  const checksFailed = md.kind === 'checks_failed';
   const apiBase = import.meta.env.VITE_API_URL || '';
 
   const [resolution, setResolution] = useState(md.divergence_resolution || null);
@@ -1463,22 +1501,22 @@ function DivergenceReviewCard({ msg, token, roomId, onDone }) {
 
   // A resolution may have landed elsewhere (another tab, the GitPanel) — reflect it.
   useEffect(() => {
-    if (resolution || !roomId || !taskId) return;
+    if (resolution || !roomId || !subjectId) return;
     let cancelled = false;
-    fetch(`${apiBase}/api/v1/rooms/${roomId}/tasks/${taskId}/divergence-review`, {
+    fetch(`${apiBase}/api/v1/rooms/${roomId}/${subjectPath}/divergence-review`, {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then(r => (r.ok ? r.json() : null))
       .then(d => { if (!cancelled && d?.divergence_state === 'resolved') setResolution({ decision: '—' }); })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [roomId, taskId, token, apiBase, resolution]);
+  }, [roomId, subjectId, subjectPath, token, apiBase, resolution]);
 
   const doResolve = async (decision) => {
     if (pending) return;
     setPending(true); setError(null);
     try {
-      const res = await fetch(`${apiBase}/api/v1/rooms/${roomId}/tasks/${taskId}/divergence-resolve`, {
+      const res = await fetch(`${apiBase}/api/v1/rooms/${roomId}/${subjectPath}/divergence-resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ decision, note: note.trim() || null }),
@@ -1509,9 +1547,11 @@ function DivergenceReviewCard({ msg, token, roomId, onDone }) {
         <div className="flex items-start gap-2.5">
           <GitCompare size={14} style={{ color: '#fbbf24', flexShrink: 0, marginTop: 1 }} />
           <div className="flex-1 min-w-0">
-            <span className="font-semibold" style={{ color: '#fbbf24' }}>Divergence review</span>
+            <span className="font-semibold" style={{ color: '#fbbf24' }}>
+              {checksFailed ? 'Divergence review · checks fail on the merge result' : 'Divergence review'}
+            </span>
             <p className="mt-0.5 leading-snug" style={{ color: 'var(--text-secondary)' }}>
-              {md.task_title} · <span style={{ fontFamily: 'monospace' }}>{md.branch}</span> ↔ {md.base}
+              {isGoal ? `Goal: ${md.goal_title || ''}` : md.task_title} · <span style={{ fontFamily: 'monospace' }}>{md.branch}</span> ↔ {md.base}
             </p>
           </div>
           <span style={{ color: 'var(--text-muted)' }}>{msg.time}</span>
@@ -1539,7 +1579,7 @@ function DivergenceReviewCard({ msg, token, roomId, onDone }) {
         <div className="flex flex-col gap-1.5" style={{ color: 'var(--text-secondary)' }}>
           {analysis.branch_side && <p><b style={{ color: 'var(--text-primary)' }}>Branch:</b> {analysis.branch_side}</p>}
           {analysis.base_side && <p><b style={{ color: 'var(--text-primary)' }}>Base:</b> {analysis.base_side}</p>}
-          {analysis.conflict_explanation && <p><b style={{ color: 'var(--text-primary)' }}>Conflict:</b> {analysis.conflict_explanation}</p>}
+          {analysis.conflict_explanation && <p><b style={{ color: 'var(--text-primary)' }}>{checksFailed ? 'Checks:' : 'Conflict:'}</b> {analysis.conflict_explanation}</p>}
           {analysis.timing && <p><b style={{ color: 'var(--text-primary)' }}>Timing:</b> {analysis.timing}</p>}
         </div>
 
@@ -1578,16 +1618,19 @@ function DivergenceReviewCard({ msg, token, roomId, onDone }) {
           <div className="flex flex-col gap-2 border-t pt-2.5" style={{ borderColor: 'rgba(251,191,36,0.25)' }}>
             {analysis.recommendation_reason && (
               <p className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                ChatMaster's recommendation: <b>{DIVERGENCE_OPTIONS.find(o => o.key === recc)?.label || recc}</b>
+                ChatMaster's recommendation: <b>{(checksFailed && CHECKS_FAILED_OPTIONS[recc]?.label) || DIVERGENCE_OPTIONS.find(o => o.key === recc)?.label || recc}</b>
                 {' — '}{analysis.recommendation_reason}
               </p>
             )}
-            {DIVERGENCE_OPTIONS.map(({ key, label, Icon, color, consequenceKey, warn }) => (
+            {DIVERGENCE_OPTIONS.map(({ key, label: baseLabel, Icon, color, consequenceKey, warn: baseWarn }) => {
+              const label = (checksFailed && CHECKS_FAILED_OPTIONS[key]?.label) || baseLabel;
+              const warn = (checksFailed && CHECKS_FAILED_OPTIONS[key]?.warn) || baseWarn;
+              return (
               <div key={key} className="flex flex-col gap-1">
                 {confirming === key ? (
                   <div className="flex flex-col gap-1.5 rounded-lg p-2" style={{ background: 'var(--bg-card)', border: `1px solid ${color}55` }}>
-                    <p className="text-[10px]" style={{ color: 'var(--text-primary)' }}>{analysis[consequenceKey] || warn}</p>
-                    <p className="text-[10px]" style={{ color: '#fbbf24' }}>{warn}</p>
+                    <p className="text-[10px]" style={{ color: 'var(--text-primary)' }}>{analysis[consequenceKey] || (isGoal && GOAL_DIVERGENCE_WARN[key]) || warn}</p>
+                    <p className="text-[10px]" style={{ color: '#fbbf24' }}>{(checksFailed && CHECKS_FAILED_OPTIONS[key]?.warn) || (isGoal && GOAL_DIVERGENCE_WARN[key]) || warn}</p>
                     {key === 'rework' && (
                       <textarea value={note} onChange={e => setNote(e.target.value)} rows={2}
                         placeholder="A note for the assignee (optional)"
@@ -1612,7 +1655,8 @@ function DivergenceReviewCard({ msg, token, roomId, onDone }) {
                   </button>
                 )}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -2351,6 +2395,16 @@ function Message({ msg, prevMsg, tokenMap, taskActions, onPlanAccepted, onPlanEd
         token={taskActions?.token}
         roomId={taskActions?.roomId}
         onDone={taskActions?.onDone}
+      />
+    );
+  }
+  if (msg.eventType === 'BRANCHES_REPAIRED') {
+    return (
+      <BranchRepairCard
+        msg={msg}
+        token={taskActions?.token}
+        roomId={taskActions?.roomId}
+        readOnly={taskActions?.readOnly}
       />
     );
   }
@@ -3426,11 +3480,15 @@ const EVENT_ICONS = {
   CI_SKIPPED:           <CheckSquare size={11} style={{ color: 'var(--text-muted)' }} />,
   CI_STATUS:            <CheckSquare size={11} style={{ color: '#06b6d4' }} />,
   GIT_CONFLICT:         <AlertTriangle size={11} style={{ color: '#ef4444' }} />,
+  // branch_hygiene_plan E6 — checks on the merge result.
+  MERGE_CHECKS_FAILED:  <AlertTriangle size={11} style={{ color: '#ef4444' }} />,
+  MERGE_CHECKS_BYPASSED: <AlertTriangle size={11} style={{ color: '#f97316' }} />,
   // internal design notes — DIVERGENCE_REVIEW renders its own card; the
   // _STARTED ack and _RESOLVED fall through to an event line.
   DIVERGENCE_REVIEW_STARTED: <GitCompare size={11} style={{ color: '#fbbf24' }} />,
   DIVERGENCE_REVIEW:    <GitCompare size={11} style={{ color: '#fbbf24' }} />,
   DIVERGENCE_RESOLVED:  <GitCompare size={11} style={{ color: '#22c55e' }} />,
+  BRANCHES_CLEANED:     <Trash2 size={11} style={{ color: 'var(--text-muted)' }} />,
   REMOTE_DIVERGENCE_REVIEW: <GitCompare size={11} style={{ color: '#fbbf24' }} />,
   REMOTE_DIVERGENCE_RESOLVED: <GitCompare size={11} style={{ color: '#22c55e' }} />,
   // internal design notes Stage 4 — a seed .gitignore add/add conflict auto-reconciled.
@@ -3473,8 +3531,9 @@ function SystemEventLine({ msg, hideRetryHint }) {
   const isRetried = msg.eventType === 'TASK_RETRIED';
   const isDispatchFailed = msg.eventType === 'TASK_DISPATCH_FAILED';
   const isImageFailed = msg.eventType === 'IMAGE_GENERATION_FAILED';
-  const isWarn = ['PLAN_DECOMPOSITION_INCOMPLETE', 'TASKS_UNASSIGNED'].includes(msg.eventType);
-  const isCicdError = ['CI_FAILED', 'GIT_CONFLICT'].includes(msg.eventType);
+  const isWarn = ['PLAN_DECOMPOSITION_INCOMPLETE', 'TASKS_UNASSIGNED', 'MERGE_CHECKS_BYPASSED'].includes(msg.eventType);
+  const isCicdError = ['CI_FAILED', 'GIT_CONFLICT', 'MERGE_CHECKS_FAILED'].includes(msg.eventType);
+  const checksNote = mergeChecksNote(msg.metadata?.merge_checks);
   const isCicdOk = ['PROMOTED_TO_MAIN', 'CI_PASSED', 'TASK_AUTO_MERGED', 'GOAL_PROMOTED_TO_DEV',
     'REMOTE_DIVERGENCE_RESOLVED'].includes(msg.eventType);
   const borderColor = isStalled ? 'rgba(249,115,22,0.4)'
@@ -3499,6 +3558,7 @@ function SystemEventLine({ msg, hideRetryHint }) {
       >
         {icon}
         <span>{msg.content}</span>
+        {checksNote && <span style={{ color: 'var(--text-muted)' }}>· {checksNote}</span>}
         {msg.eventType === 'REMOTE_DIVERGENCE_RESOLVED' && msg.metadata?.decision && (
           <RemoteDivergencePushHint metadata={msg.metadata} />
         )}
@@ -3541,14 +3601,15 @@ function buildGroupedMessages(rawMsgs, currentUserId) {
     if (eventType === 'CHECKPOINT_RESOLVED') {
       checkpointResolutions.set(checkpointKey(message.metadata, message.task_id), message.metadata || {});
     }
-    if (eventType === 'DIVERGENCE_REVIEW' && message.task_id) {
+    const divKey = divergenceKey(message.task_id, message.metadata);
+    if (eventType === 'DIVERGENCE_REVIEW' && divKey) {
       // rawMsgs is chronological: a fresh review starts a new cycle, so any
       // DIVERGENCE_RESOLVED from a PREVIOUS cycle no longer applies to it.
-      divergenceLatest.set(String(message.task_id), message.id);
-      divergenceResolutions.delete(String(message.task_id));
+      divergenceLatest.set(divKey, message.id);
+      divergenceResolutions.delete(divKey);
     }
-    if (eventType === 'DIVERGENCE_RESOLVED' && message.task_id) {
-      divergenceResolutions.set(String(message.task_id), message.metadata || {});
+    if (eventType === 'DIVERGENCE_RESOLVED' && divKey) {
+      divergenceResolutions.set(divKey, message.metadata || {});
     }
     const conflictId = message.metadata?.remote_divergence_id;
     if (isPullConflictCard(eventType, message.metadata)) {
@@ -3617,10 +3678,11 @@ function buildGroupedMessages(rawMsgs, currentUserId) {
       continue;
     }
     if (eventType === 'REMOTE_DIVERGENCE_RESOLVED' && pullConflictLatest.has(conflictId)) continue;
+    const mDivKey = divergenceKey(m.task_id, m.metadata);
     if (eventType === 'DIVERGENCE_REVIEW') {
-      if (m.task_id && divergenceLatest.get(String(m.task_id)) !== m.id) continue;
+      if (mDivKey && divergenceLatest.get(mDivKey) !== m.id) continue;
       const entry = toMsgEntry(m, currentUserId);
-      const resolution = m.task_id && divergenceResolutions.get(String(m.task_id));
+      const resolution = mDivKey && divergenceResolutions.get(mDivKey);
       if (resolution) {
         entry.metadata = { ...entry.metadata, divergence_resolution: resolution };
       }
@@ -3628,11 +3690,11 @@ function buildGroupedMessages(rawMsgs, currentUserId) {
       continue;
     }
     if (eventType === 'DIVERGENCE_RESOLVED'
-      && m.task_id && divergenceLatest.has(String(m.task_id))) {
+      && mDivKey && divergenceLatest.has(mDivKey)) {
       continue; // shown inside the card
     }
     if (eventType === 'DIVERGENCE_REVIEW_STARTED'
-      && m.task_id && divergenceLatest.has(String(m.task_id))) {
+      && mDivKey && divergenceLatest.has(mDivKey)) {
       continue; // the card that follows makes the "started" ack redundant
     }
     // The resolution is represented inside its request card. Keep a fallback
@@ -4711,6 +4773,7 @@ function RoomChat({ room, token, pullConflictFocus, onDelete, onRoomStateChange,
             eventType === 'CI_PASSED' || eventType === 'CI_FAILED' ||
             eventType === 'TASK_AUTO_MERGED' || eventType === 'TASK_MERGED' ||
             eventType === 'TASK_MERGE_REVERTED' || eventType === 'TASK_WAITING_REVIEW' ||
+            eventType === 'MERGE_CHECKS_FAILED' ||
             eventType === 'PROMOTED_TO_MAIN' || eventType === 'PROMOTION_REJECTED' ||
             eventType === 'GOAL_REVIEW_OPENED' || eventType === 'GOAL_REVIEW_REJECTED' ||
             eventType === 'GOAL_BRANCH_PUBLISHED' ||
@@ -4727,10 +4790,13 @@ function RoomChat({ room, token, pullConflictFocus, onDelete, onRoomStateChange,
             eventType === 'GOAL_REVIEW_OPENED' || eventType === 'GOAL_REVIEW_REJECTED' ||
             eventType === 'GOAL_BRANCH_PUBLISHED' ||
             eventType === 'GOAL_PROMOTED_TO_DEV' || eventType === 'GIT_CONFLICT' ||
+            eventType === 'MERGE_CHECKS_FAILED' ||
             eventType === 'DIVERGENCE_REVIEW_STARTED' || eventType === 'DIVERGENCE_REVIEW' ||
             eventType === 'DIVERGENCE_RESOLVED' || eventType === 'REMOTE_DIVERGENCE_REVIEW' ||
             eventType === 'REMOTE_DIVERGENCE_RESOLVED' || eventType === 'WORKING_BRANCH_RENAMED' ||
             eventType === 'PROMOTION_NEEDS_PULL' ||
+            // branch_hygiene_plan E4/E7 — cleanup and repair change the branch tree.
+            eventType === 'BRANCHES_CLEANED' || eventType === 'BRANCHES_REPAIRED' ||
             eventType === 'CI_PASSED' || eventType === 'CI_FAILED' || eventType === 'CI_STATUS') {
           onGitFlowEvent?.();
         }
@@ -4780,8 +4846,9 @@ function RoomChat({ room, token, pullConflictFocus, onDelete, onRoomStateChange,
         if (eventType === 'DIVERGENCE_REVIEW') {
           onTaskEvent?.();
           setMessages(prev => {
+            const key = divergenceKey(data.task_id, data.metadata);
             const withoutOld = prev.filter(
-              m => !(m.eventType === 'DIVERGENCE_REVIEW' && m.taskId === data.task_id),
+              m => !(m.eventType === 'DIVERGENCE_REVIEW' && divergenceKey(m.taskId, m.metadata) === key),
             );
             return [...withoutOld, {
               id: data.id,

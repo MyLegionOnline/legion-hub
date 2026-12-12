@@ -29,15 +29,28 @@ References in a prompt (``{{ expr }}``):
 
 A group's *output* is the output of its one sink node (the child no sibling
 depends on), or of the child named by its ``output`` field.
+
+A node's ``when`` (internal design notes) is a
+condition without braces over the same references; the node runs only when it
+holds::
+
+    when := ("not")* operand (("==" | "!=") literal)?
+    operand := reference | count(nodes.g)
+    literal := a JSON scalar: "text", 3, 1.5, true, false, null
+
+A reference alone is tested for truthiness (``false``, ``null``, ``0``, ``""``,
+``[]``, ``{}`` are false); a missing field is ``null``. A node mentioned in
+``when`` becomes a dependency, as a ``for_each`` source does.
 """
 
 from __future__ import annotations
 
 import copy
+import json
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 NODE_AGENT = "agent"
 NODE_APPROVAL = "approval"
@@ -56,6 +69,7 @@ MAX_NODES = 60                # every node, group children included
 MAX_RETRIES = 5
 MAX_PROMPT_CHARS = 20_000
 MAX_TITLE_CHARS = 200
+MAX_WHEN_CHARS = 500
 MAX_TIMEOUT_MIN = 7 * 24 * 60
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -168,6 +182,88 @@ def iter_refs(text: str) -> Iterable[tuple[str, Ref | str]]:
     """Yield ``(raw_expr, parsed)`` for every ``{{…}}`` in *text*."""
     for m in REF_RE.finditer(text or ""):
         yield m.group(1), parse_ref(m.group(1))
+
+
+# ---------------------------------------------------------------------------
+# Conditions (``when``)
+# ---------------------------------------------------------------------------
+
+_NOT_RE = re.compile(r"^not\s+")
+_WHEN_RE = re.compile(
+    r"^(count\(\s*[^()\s]+\s*\)|[A-Za-z0-9_.\-\[\]*]+)\s*(?:(==|!=)\s*(.*?))?\s*$", re.S,
+)
+
+
+@dataclass(frozen=True)
+class WhenExpr:
+    """A parsed ``when`` condition."""
+
+    text: str
+    negate: bool                  # an odd number of leading ``not``
+    ref: Ref
+    op: Optional[str] = None      # "==" | "!=" | None (truthiness)
+    literal: Any = None
+
+
+def parse_when(text: Any) -> WhenExpr | str:
+    """Parse a ``when`` condition; a string return is the error text."""
+    if not isinstance(text, str) or not text.strip():
+        return "must be a non-empty condition, e.g. nodes.check.output.ok"
+    rest = text.strip()
+    if "{{" in rest or "}}" in rest:
+        return "write the condition without {{ }}, e.g. nodes.check.output.ok"
+    negate = False
+    while True:
+        m = _NOT_RE.match(rest)
+        if not m:
+            break
+        negate = not negate
+        rest = rest[m.end():].lstrip()
+    m = _WHEN_RE.match(rest)
+    if not m:
+        return (f"cannot read condition {text.strip()!r}: expected [not] <reference> "
+                "[== or != <JSON value>] (and / or are not supported)")
+    ref = parse_ref(m.group(1))
+    if isinstance(ref, str):
+        return ref
+    op = m.group(2)
+    literal: Any = None
+    if op is not None:
+        raw = m.group(3) or ""
+        try:
+            literal = json.loads(raw)
+        except ValueError:
+            return (f"{raw!r} is not a JSON value: write text in double quotes (\"down\"), "
+                    "numbers, true, false or null")
+        if isinstance(literal, (list, dict)):
+            return "compare with a single value (text, number, true, false or null)"
+        if isinstance(literal, float) and not math.isfinite(literal):
+            return f"{raw!r} is not a finite number"
+    return WhenExpr(text.strip(), negate, ref, op, literal)
+
+
+def json_truthy(value: Any) -> bool:
+    """JSON truthiness: false, null, 0, "", [] and {} are false."""
+    return bool(value)
+
+
+def json_equal(a: Any, b: Any) -> bool:
+    """Equality without Python's ``True == 1``: booleans equal only booleans."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    return a == b
+
+
+def eval_when(expr: WhenExpr, resolve: Callable[[Ref], Any]) -> bool:
+    """Evaluate *expr*; ``resolve`` returns a reference's value (None if missing)."""
+    value = resolve(expr.ref)
+    if expr.op is None:
+        result = json_truthy(value)
+    else:
+        result = json_equal(value, expr.literal)
+        if expr.op == "!=":
+            result = not result
+    return not result if expr.negate else result
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +626,7 @@ class _Validator:
                     self.err(f"{path}.depends_on", f"unknown node {d}")
             if node.get("type") == NODE_GROUP:
                 self._group_for_each(key, node, path, deps)
+            self._when_deps(node, key, deps, self.top)
             node["depends_on"] = deps
             self.deps[key] = [d for d in deps if d in self.top and d != key]
         self.child_deps: dict[str, dict[str, list[str]]] = {}
@@ -547,6 +644,7 @@ class _Validator:
                             f"{d} is not a node of group {gkey} (a group node depends only "
                             "on nodes of the same group; the group itself depends on the rest)",
                         )
+                self._when_deps(child, ckey, deps, kids)
                 child["depends_on"] = deps
                 cdeps[ckey] = [d for d in deps if d in kids and d != ckey]
             self.child_deps[gkey] = cdeps
@@ -563,10 +661,12 @@ class _Validator:
         if self.errors:
             return
 
-        # Pass 3: prompts and references.
+        # Pass 3: prompts, conditions and references.
         for key, node in self.top.items():
+            self._when(node, self.top_path[key], key, group=None)
             if node.get("type") == NODE_GROUP:
                 for ckey, child in self.children[key].items():
+                    self._when(child, self.child_path[ckey], ckey, group=key)
                     self._prompt(child, self.child_path[ckey], ckey, group=key)
             else:
                 self._prompt(node, self.top_path[key], key, group=None)
@@ -593,7 +693,7 @@ class _Validator:
             self.err(f"{path}.type", "groups cannot be nested")
             return None
 
-        allowed = {"key", "type", "title", "depends_on", "join"}
+        allowed = {"key", "type", "title", "depends_on", "join", "when"}
         if ntype == NODE_AGENT:
             allowed |= {"role", "prompt", "output_schema", "retries", "timeout_min"}
         elif ntype == NODE_APPROVAL:
@@ -609,6 +709,18 @@ class _Validator:
         join = node.setdefault("join", JOIN_ALL)
         if join not in JOINS:
             self.err(f"{path}.join", f"must be one of {', '.join(JOINS)}")
+        if "when" in node:
+            when = node["when"]
+            if when is None or (isinstance(when, str) and not when.strip()):
+                node.pop("when")  # an empty condition = no condition
+            elif isinstance(when, str) and len(when) > MAX_WHEN_CHARS:
+                self.err(f"{path}.when", f"too long ({len(when)} > {MAX_WHEN_CHARS} characters)")
+            else:
+                parsed = parse_when(when)
+                if isinstance(parsed, str):
+                    self.err(f"{path}.when", parsed)
+                else:
+                    node["when"] = parsed.text
 
         if ntype in (NODE_AGENT, NODE_APPROVAL):
             prompt = node.get("prompt")
@@ -698,19 +810,91 @@ class _Validator:
         else:
             node["_item_schema"] = array_items_schema(schema)
 
+    # -- conditions -----------------------------------------------------------
+
+    def _when_deps(self, node: dict, key: str, deps: list[str], pool: dict[str, dict]) -> None:
+        """A node named in ``when`` must finish first; add the edge if the author did not."""
+        if "when" not in node:
+            return
+        expr = parse_when(node["when"])
+        if not isinstance(expr, WhenExpr):
+            return
+        k = expr.ref.key
+        if expr.ref.kind in ("node", "group", "projection", "count") and k in pool \
+                and k != key and k not in deps:
+            deps.append(k)
+
+    def _upstream(self, key: str, group: str | None) -> tuple[set[str], set[str]]:
+        if group is None:
+            return _ancestors(self.deps, key), set()
+        return _ancestors(self.deps, group), _ancestors(self.child_deps[group], key)
+
+    def _when(self, node: dict, path: str, key: str, *, group: str | None) -> None:
+        if "when" not in node:
+            return
+        wpath = f"{path}.when"
+        expr = parse_when(node["when"])
+        if isinstance(expr, str):  # pragma: no cover - pass 1 reports it
+            self.err(wpath, expr)
+            return
+        ancestors, sibling_anc = self._upstream(key, group)
+        before = len(self.errors)
+        self._ref(expr.ref, wpath, group, ancestors, sibling_anc)
+        if len(self.errors) > before or expr.op is None or expr.literal is None:
+            # null is a fair comparison for any field: a missing field is null.
+            return
+        self._check_literal(expr, self._ref_schema(expr.ref, group), wpath)
+
+    def _ref_schema(self, ref: Ref, group: str | None) -> Any:
+        """The schema of an already checked reference's value."""
+        if ref.kind == "input":
+            return resolve_path(self.input_schema, ref.path)
+        if ref.kind == "item":
+            return resolve_path(self.top[group].get("_item_schema", ANY), ref.path) if group else ANY
+        if ref.kind in ("item_index", "count"):
+            return {"type": "integer"}
+        if ref.kind in ("group", "projection"):
+            return {"type": "array"}
+        key = ref.key or ""
+        kids = self.children.get(group, {}) if group is not None else {}
+        target = kids.get(key) or self.top.get(key) or {}
+        return resolve_path(target.get("output_schema") or ANY, ref.path)
+
+    def _check_literal(self, expr: WhenExpr, schema: Any, path: str) -> None:
+        if schema is ANY or not isinstance(schema, dict):
+            return
+        lit = expr.literal
+        if isinstance(lit, bool):
+            lit_types = {"boolean"}
+        elif isinstance(lit, int):
+            lit_types = {"integer", "number"}
+        elif isinstance(lit, float):
+            lit_types = {"number"} | ({"integer"} if lit.is_integer() else set())
+        else:
+            lit_types = {"string"}
+        types = _types(schema)
+        shown = json.dumps(lit, ensure_ascii=False)
+        if types and not types & lit_types:
+            if types - {"null"} == {"boolean"} and "string" in lit_types:
+                self.err(path, f"{expr.ref.expr} is true or false; compare with true or false "
+                               f"without quotes, not {shown}")
+            else:
+                self.warn(path, f"{expr.ref.expr} is declared as {'/'.join(sorted(types))}, "
+                                f"so it never equals {shown}")
+            return
+        enum = schema.get("enum")
+        if isinstance(enum, list) and enum and not any(json_equal(lit, v) for v in enum):
+            self.warn(path, f"{shown} is not one of the values {expr.ref.expr} may take")
+
     # -- prompts --------------------------------------------------------------
 
     def _prompt(self, node: dict, path: str, key: str, *, group: str | None) -> None:
         prompt = node.get("prompt")
         if not isinstance(prompt, str):
             return
-        if group is None:
-            ancestors = _ancestors(self.deps, key)
-            sibling_anc: set[str] = set()
-        else:
-            ancestors = _ancestors(self.deps, group)
-            sibling_anc = _ancestors(self.child_deps[group], key)
+        ancestors, sibling_anc = self._upstream(key, group)
         total_chars = 0
+        warned: set[str] = set()
         for raw, ref in iter_refs(prompt):
             if isinstance(ref, str):
                 self.err(f"{path}.prompt", ref)
@@ -718,6 +902,7 @@ class _Validator:
             chars = self._ref(ref, f"{path}.prompt", group, ancestors, sibling_anc)
             if chars is not None:
                 total_chars += chars
+                self._warn_conditional(ref, f"{path}.prompt", group, warned)
         limit = self.settings.get("inputs_token_limit") or DEFAULT_SETTINGS["inputs_token_limit"]
         tokens = chars_to_tokens(total_chars)
         if tokens > limit:
@@ -727,6 +912,17 @@ class _Validator:
                 "if they really do — project single fields (nodes.<group>[*].output.<field>) "
                 "or bound the schema (maxItems, maxLength)",
             )
+
+    def _warn_conditional(self, ref: Ref, path: str, group: str | None, warned: set[str]) -> None:
+        """A prompt quoting a node with ``when``: that output is null when it is not taken."""
+        key = ref.key
+        if ref.kind not in ("node", "group", "projection") or not key or key in warned:
+            return
+        kids = self.children.get(group, {}) if group is not None else {}
+        target = kids.get(key) or self.top.get(key) or {}
+        if target.get("when"):
+            warned.add(key)
+            self.warn(path, f"nodes.{key} has a when condition; its output may be null")
 
     def _ref(
         self, ref: Ref, path: str, group: str | None,

@@ -6,11 +6,15 @@ from typing import Any
 from app.core.tools.registry import REGISTRY, Tool, ToolContext
 
 
-def main_protected_error(path: str, task_id: Any, working_branch: str = "dev") -> str:
-    """Tool result for a write that ``workspaced`` would not commit on ``main``.
+def main_protected_error(
+    path: str, task_id: Any, working_branch: str = "dev", branch: str = "main",
+) -> str:
+    """Tool result for a write that ``workspaced`` would not commit on ``branch``.
 
-    The file is already on disk; only the auto-commit was refused.  The agent
-    can recover by itself once it knows which branch to go back to.
+    ``main`` is protected for every agent; in a task the room's working branch
+    is too (internal design notes E5). The file is already
+    on disk; only the auto-commit was refused. The agent can recover by itself
+    once it knows which branch to go back to.
     """
     if task_id:
         from app.core.room_git_flow import task_branch_name
@@ -21,11 +25,29 @@ def main_protected_error(path: str, task_id: Any, working_branch: str = "dev") -
             f"check out your working branch (`{working_branch}` or your task branch; "
             "the change carries over)"
         )
+    if branch == "main":
+        why = "the workspace is on `main`, and agents never commit to main"
+        tail = "Do not commit to main with git either."
+    else:
+        why = (
+            f"the workspace is on `{branch}`, and in a task only Legion changes it, "
+            "when it merges your task branch"
+        )
+        tail = f"Do not commit to `{branch}` with git either."
     return (
-        f"Error: {path} was written to disk but not committed: the workspace is on "
-        f"`main`, and agents never commit to main. To recover, {switch}, then "
-        "repeat this call so it is committed there. Do not commit to main with git either."
+        f"Error: {path} was written to disk but not committed: {why}. "
+        f"To recover, {switch}, then repeat this call so it is committed there. {tail}"
     )
+
+
+async def task_protected_kw(ctx: Any) -> dict[str, Any]:
+    """``protected_branches`` for an agent's file write in a task (E5): the
+    room's working branch. Empty outside a task."""
+    if not getattr(ctx, "task_id", None) or ctx.room_id is None or ctx.db is None:
+        return {}
+    from app.core.room_git_flow import room_working_branch
+
+    return {"protected_branches": [await room_working_branch(ctx.room_id, ctx.db)]}
 
 
 class WriteFileTool(Tool):
@@ -91,13 +113,15 @@ class WriteFileTool(Tool):
         try:
             await wsd.write_workspace_file(
                 str(ctx.room_id), boundary_path, content, commit_message=commit_msg,
+                **await task_protected_kw(ctx),
                 **({"tree": tree} if tree else {}),
             )
-        except wsd.WorkspaceMainProtectedError:
+        except wsd.WorkspaceBranchProtectedError as exc:
             from app.core.room_git_flow import room_working_branch
 
             return main_protected_error(
-                path, ctx.task_id, await room_working_branch(ctx.room_id, ctx.db)
+                path, ctx.task_id, await room_working_branch(ctx.room_id, ctx.db),
+                branch=getattr(exc, "branch", "main"),
             )
         try:
             from app.core.context_observations import invalidate_path

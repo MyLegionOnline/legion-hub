@@ -81,6 +81,7 @@ def _error(status_code: int, code: str, message: str, **extra: Any) -> HTTPExcep
 
 TERMS_REQUIRED = "terms_update_required"
 SERVER_TERMS_REQUIRED = "server_terms_required"
+TELEGRAM_LINK_REQUIRED = "telegram_link_required"
 
 
 def _terms_error() -> HTTPException:
@@ -212,8 +213,9 @@ async def reserve(caller: Caller, *, call_id: UUID, market_item_id: str | None, 
     if response.status_code == 403 and code == TERMS_REQUIRED:
         _accepted.pop(_digest(caller.api_key or ""), None)
         raise _terms_error()
-    if response.status_code == 403 and code == SERVER_TERMS_REQUIRED:
-        # Terms §6: the server's own terms, accepted in Market before its first call.
+    if response.status_code == 403 and code in (SERVER_TERMS_REQUIRED, TELEGRAM_LINK_REQUIRED):
+        # Terms §6: the server's own terms, accepted in Market before its first
+        # call; a server that sends to the account's Telegram chat needs it linked.
         raise HTTPException(status_code=403, detail=detail)
     if response.status_code == 402:
         extra = {k: detail[k] for k in ("required_mcr", "available_mcr") if k in detail}

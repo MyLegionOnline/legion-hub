@@ -35,6 +35,7 @@ from app.reaper import exited_sweeper, idle_reaper
 from app.path_contract import WorkspacePathError, normalize_workspace_path, workspace_absolute_path
 from app.schemas import (
     ChecksRunRequest,
+    MergePreviewChecksRequest,
     ChecksRunResponse,
     ExecRequest,
     ExecResponse,
@@ -65,6 +66,14 @@ from app.schemas import (
     GitDiffResponse,
     GitDiscardBranchRequest,
     GitDiscardBranchResponse,
+    GitDiscardBranchesRequest,
+    GitDiscardBranchesResponse,
+    GitDiscardMergedRequest,
+    GitGuardRestoreRequest,
+    GitGuardSnapshotRequest,
+    GitDiscardMergedResponse,
+    GitMergedBranchesRequest,
+    GitMergedBranchesResponse,
     GitDivergenceResponse,
     GitEnsureBaseBranchesRequest,
     GitRemoteBranchExistsRequest,
@@ -618,6 +627,7 @@ async def workspace_write_file(room_id: str, path: str, req: FileWriteRequest):
         result = await asyncio.to_thread(
             _write_file, room_id, path, req.content, commit_message=req.commit_message,
             commit_only_path=req.commit_only_path, tree=req.tree,
+            protected_branches=req.protected_branches or None,
         )
         return FileWriteResponse(**result)
     except TaskTreeError:
@@ -1390,6 +1400,75 @@ async def git_discard_branch_workspace(room_id: str, req: GitDiscardBranchReques
 
 
 @app.post(
+    "/workspaces/{room_id}/git/discard-branches",
+    response_model=GitDiscardBranchesResponse,
+    dependencies=[Depends(verify_token)],
+)
+async def git_discard_branches_workspace(room_id: str, req: GitDiscardBranchesRequest):
+    """internal design notes E1 (R1) — discard several branches
+    under one lock, each with a backup tag; with ``only_if_ancestor_of`` the
+    others go only when their work is already in that branch."""
+    from app.git_ops import git_discard_branches
+    return GitDiscardBranchesResponse(**git_discard_branches(
+        room_id, req.names,
+        only_if_ancestor_of=req.only_if_ancestor_of,
+        working_branch=req.working_branch,
+    ))
+
+
+@app.post(
+    "/workspaces/{room_id}/git/merged-branches",
+    response_model=GitMergedBranchesResponse,
+    dependencies=[Depends(verify_token)],
+)
+async def git_merged_branches_workspace(room_id: str, req: GitMergedBranchesRequest):
+    """internal design notes E4 — which local branches are already
+    in their base or in the working branch (and which a task tree holds). Pure read."""
+    from app.git_ops import git_merged_branches
+    return GitMergedBranchesResponse(**git_merged_branches(room_id, req.bases, req.working_branch))
+
+
+@app.post(
+    "/workspaces/{room_id}/git/discard-merged",
+    response_model=GitDiscardMergedResponse,
+    dependencies=[Depends(verify_token)],
+)
+async def git_discard_merged_workspace(room_id: str, req: GitDiscardMergedRequest):
+    """internal design notes E4 — the cleanup's apply step: each
+    branch is checked again under the room lock, then tag-backed and deleted."""
+    from app.git_ops import git_discard_merged_branches
+    return GitDiscardMergedResponse(
+        **git_discard_merged_branches(room_id, req.targets, req.working_branch)
+    )
+
+
+@app.post(
+    "/workspaces/{room_id}/git/guard-refs/snapshot",
+    dependencies=[Depends(verify_token)],
+)
+async def git_guard_refs_snapshot(room_id: str, req: GitGuardSnapshotRequest):
+    """internal design notes E5 — snapshot before a task's bash."""
+    from app.git_ops import git_snapshot_guarded_refs
+
+    return await asyncio.to_thread(
+        git_snapshot_guarded_refs, room_id, req.task_branch, req.working_branch
+    )
+
+
+@app.post(
+    "/workspaces/{room_id}/git/guard-refs/restore",
+    dependencies=[Depends(verify_token)],
+)
+async def git_guard_refs_restore(room_id: str, req: GitGuardRestoreRequest):
+    """E5 (R3) — roll back the refs the agent moved, HEAD back to the task branch."""
+    from app.git_ops import git_restore_guarded_refs
+
+    return await asyncio.to_thread(
+        git_restore_guarded_refs, room_id, req.snapshot, req.task_branch, req.tree
+    )
+
+
+@app.post(
     "/workspaces/{room_id}/git/prepare-pull-rework",
     response_model=GitPullReworkResponse,
     dependencies=[Depends(verify_token)],
@@ -1579,6 +1658,49 @@ async def run_workspace_checks(room_id: str, req: ChecksRunRequest):
         logger.exception("checks run failed for %s", room_id)
         raise HTTPException(status_code=500, detail=str(e))
     return ChecksRunResponse(**outcome)
+
+
+@app.post(
+    "/workspaces/{room_id}/git/merge-preview/checks",
+    dependencies=[Depends(verify_token)],
+)
+async def run_merge_preview_checks(room_id: str, req: MergePreviewChecksRequest):
+    """internal design notes E6 — the room's checks on the merge result.
+
+    Builds the commit ``branch → target`` would produce without moving a ref,
+    runs the declared checks of ``scope`` in a throwaway worktree on it and
+    drops both. Returns ``{preview, checks}``; the caller merges for real with
+    ``expected_tips = preview.tips``.
+    """
+    from app.checks import run_merge_preview_checks as _run_preview_checks
+    from app.schemas import ExecRequest as _ExecRequest
+    from app.task_tree import container_path
+
+    def _exec_for_tree(name: str):
+        cwd = container_path(name)
+
+        async def _exec_fn(cmd: list[str], timeout_sec: int, env: dict[str, str] | None) -> dict:
+            result = await docker_mgr.exec(
+                room_id,
+                _ExecRequest(cmd=cmd, cwd=cwd, timeout_sec=timeout_sec, env=env),
+            )
+            return {
+                "exit_code": result.exit_code,
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+                "timed_out": result.truncated and result.exit_code == -1,
+            }
+
+        return _exec_fn
+
+    try:
+        return await _run_preview_checks(
+            room_id, req.branch, req.target, req.scope, req.timeout_sec,
+            exec_for_tree=_exec_for_tree, strategy=req.strategy, env=req.env, message=req.message,
+        )
+    except Exception as e:
+        logger.exception("merge preview checks failed for %s", room_id)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post(

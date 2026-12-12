@@ -865,21 +865,90 @@ async def _legion_account_id(user_id: UUID) -> str | None:
     return str(account_id) if account_id else None
 
 
+#: Longest room or pipeline name sent to the Gateway (Gateway cuts at the same length).
+CALL_CONTEXT_NAME_MAX = 100
+_CONTROL_RUN = re.compile(r"[\x00-\x20\x7f-\x9f  ]+")
+
+
+def _context_name(value: Any) -> str | None:
+    """One line, no control characters, at most ``CALL_CONTEXT_NAME_MAX`` characters."""
+    if not isinstance(value, str):
+        return None
+    text = _CONTROL_RUN.sub(" ", value).strip()[:CALL_CONTEXT_NAME_MAX].rstrip()
+    return text or None
+
+
+async def _call_context(room_id: UUID, request_id: UUID | None) -> dict[str, str] | None:
+    """What a tenant-aware MCP is told about where the call comes from
+    (internal design notes, stage 4): the room's
+    name and, for a task of a pipeline run, the pipeline's name. The Hub
+    reads both itself, so an agent cannot put another name in a notification
+    header. Sent in the request body: names need not be latin-1."""
+    from sqlalchemy import union_all
+
+    from app.core.mcp_credits import _short_session_factory
+    from app.models.pipeline import PipelineDef, PipelineRun
+    from app.models.session.agent_subtask import AgentSubtaskSession
+    from app.models.session.cm_agent_proxy import CmAgentProxySession
+    from app.models.session.user_agent import UserAgentSession
+    from app.models.task import Task
+
+    try:
+        async with _short_session_factory()() as session:
+            room_name = await session.scalar(select(Room.name).where(Room.id == room_id))
+            pipeline_name = None
+            if request_id is not None:
+                # `request_id` is the agent's session: a task run (proxy), a
+                # direct chat bound to a task, or a subtask of one.
+                session_task = union_all(*(
+                    select(table.c.task_id).where(table.c.session_id == request_id)
+                    for table in (CmAgentProxySession.__table__, UserAgentSession.__table__,
+                                  AgentSubtaskSession.__table__)
+                )).subquery()
+                pipeline_name = await session.scalar(
+                    select(PipelineDef.name)
+                    .join(PipelineRun, PipelineRun.def_id == PipelineDef.id)
+                    .join(Task, Task.pipeline_run_id == PipelineRun.id)
+                    .where(Task.id.in_(select(session_task.c.task_id)), Task.room_id == room_id)
+                    .limit(1)
+                )
+    except Exception:
+        # The call goes on without a header; the MCP decides what that means.
+        logger.warning("could not read the call context of room %s", room_id, exc_info=True)
+        return None
+    context = {
+        key: name
+        for key, name in (("room_name", _context_name(room_name)), ("pipeline_name", _context_name(pipeline_name)))
+        if name
+    }
+    return context or None
+
+
+#: Gateway refusals the person resolves in the Legion Market, with what to do
+#: when the Gateway's sentence is missing.
+_MARKET_REFUSALS = {
+    "server_terms_required": "Accept the terms of this server in the Legion Market first",
+    "telegram_link_required": "Link a Telegram chat for this server on its page in the Legion Market first",
+}
+
+
 def _server_terms_refusal(response: httpx.Response) -> str | None:
-    """What the agent is told when the call needs Server Terms not accepted
-    yet: the Gateway's sentence, which names the Market page to accept them on."""
+    """What the agent is told when the call needs something only the person
+    can do in Market — accept the Server Terms, link a Telegram chat: the
+    Gateway's sentence, which names the Market page to do it on."""
     if response.status_code != 403:
         return None
     try:
         detail = response.json().get("detail")
     except Exception:
         return None
-    if not isinstance(detail, dict) or detail.get("code") != "server_terms_required":
+    code = detail.get("code") if isinstance(detail, dict) else None
+    if code not in _MARKET_REFUSALS:
         return None
-    message = str(detail.get("message") or "Accept the terms of this server in the Legion Market first")
+    message = str(detail.get("message") or _MARKET_REFUSALS[code]).rstrip(".")
     return (
-        f"Error: [server_terms_required] {message}. "
-        "Tell the user; the call works once they have accepted. Do not retry before that."
+        f"Error: [{code}] {message}. "
+        "Tell the user; the call works once they have done it. Do not retry before that."
     )
 
 
@@ -3107,6 +3176,11 @@ async def execute_mcp_tool(
         # earns on operator approval has to wrap billing and the call itself,
         # not just precede them. Non-VPS bindings always take exactly one
         # pass: `_is_vps_binding` gates the only `continue` in this loop.
+        # Only a tenant-aware MCP gets the call's context (the Gateway hands
+        # it on in `_meta`); a stateless one is not told the room's name.
+        call_context = (
+            await _call_context(room_id, request_id) if binding.isolation == "tenant_aware" else None
+        )
         for _vps_trust_attempt in range(2):
             # internal design notes §3.9 — the copy is taken here, inside the loop
             # and before billing: it needs the resolved connection, and on a
@@ -3181,6 +3255,8 @@ async def execute_mcp_tool(
                 # Legion Gateway reserves it in the central wallet under it.
                 "call_id": str(call_id) if call_id else (str(legion_call_id) if legion_key else None),
             }
+            if call_context:
+                payload["context"] = call_context
             gateway_timeout = _gateway_timeout_for(binding.market_slug, binding.tool_name, arguments)
             oauth_mode = _mcp_auth_mode(binding.custom_config) == "oauth"
             # A key-paid call names its account by the key; ours by this header.

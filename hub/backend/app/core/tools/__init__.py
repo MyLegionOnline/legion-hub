@@ -65,6 +65,9 @@ from app.core.tools import _room_config  # noqa: F401
 from app.core.tools import _load_skill  # noqa: F401
 # E7: ChatMaster builds and runs pipelines (the "pipeline" offer group).
 from app.core.tools import _pipelines  # noqa: F401
+# internal design notes E4: ChatMaster's branch status, cleanup
+# and merge through Legion (the "git" offer group).
+from app.core.tools import _git_branches  # noqa: F401
 
 # internal design notes Stage 15: publish a branch and name the commit to deploy.
 from app.core.tools import _publish_for_deploy  # noqa: F401

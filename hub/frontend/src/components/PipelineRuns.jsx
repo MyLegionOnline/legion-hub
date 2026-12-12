@@ -6,7 +6,7 @@ import { Loader2, Play, RotateCcw, Square, ChevronDown, ChevronUp, X, Clock, Web
 import { pipelinesRequest, responseErrors } from '../api/pipelines';
 import { pt } from '../lib/pipelinesI18n';
 import {
-  inputFormFields, inputToForm, formToInput, nodeStatesFromTasks,
+  inputFormFields, inputToForm, formToInput, nodeStatesFromTasks, taskNotTaken, NOT_TAKEN,
   formatDuration, formatCost, runDurationSeconds,
 } from '../lib/pipelineSpec';
 import { PipelineGraph } from './PipelineGraph';
@@ -162,6 +162,7 @@ export function RunList({ room, token, pipeline, refreshTick, onOpen }) {
 function TaskRow({ task }) {
   const [open, setOpen] = useState(false);
   const hasOutput = task.output !== null && task.output !== undefined;
+  const notTaken = taskNotTaken(task);
   return (
     <div className="text-[11px] flex flex-col gap-0.5 px-2 py-1.5 rounded-lg" style={{ background: 'var(--bg-card)' }} data-testid="pipeline-run-task">
       <div className="flex items-center gap-2">
@@ -169,9 +170,15 @@ function TaskRow({ task }) {
           {task.node_key}{task.item_index != null ? ` #${task.item_index + 1}` : ''}
         </span>
         <span className="truncate flex-1" style={{ color: 'var(--text-secondary)' }} title={task.title}>{task.title}</span>
-        <span style={{ color: task.state === 'completed' ? '#22c55e' : task.state === 'failed' ? '#ef4444' : 'var(--text-muted)' }}>
-          {task.state}{task.stop_reason ? ` (${task.stop_reason})` : ''}
-        </span>
+        {notTaken ? (
+          <span style={{ color: 'var(--text-muted)' }} data-testid="pipeline-task-not-taken" title={pt('notTakenReason')}>
+            {pt('notTaken')}
+          </span>
+        ) : (
+          <span style={{ color: task.state === 'completed' ? '#22c55e' : task.state === 'failed' ? '#ef4444' : 'var(--text-muted)' }}>
+            {task.state}{task.stop_reason ? ` (${task.stop_reason})` : ''}
+          </span>
+        )}
         {hasOutput && (
           <button type="button" onClick={() => setOpen(v => !v)} className="flex items-center gap-0.5" style={{ color: 'var(--text-muted)' }}>
             {open ? <ChevronUp size={11} /> : <ChevronDown size={11} />} {open ? pt('hideOutput') : pt('fullOutput')}
@@ -226,8 +233,15 @@ export function RunDetail({ room, token, pipeline, runId, refreshTick, onBack, o
   if (!run) return <div className="p-4"><Loader2 size={14} className="animate-spin" style={{ color: 'var(--text-muted)' }} /></div>;
 
   const tasks = (run.tasks || []).filter(t => t.state !== 'continued');
-  const statuses = spec ? nodeStatesFromTasks(spec, tasks) : null;
+  const statuses = spec ? nodeStatesFromTasks(spec, tasks, run.nodes) : null;
   const report = run.report || null;
+  // Steps with no task: the final report lists them; while running, the run's
+  // own node states show the steps already not taken.
+  const taskless = report?.nodes
+    ? report.nodes.filter(r => !r.task_id)
+    : Object.entries(run.nodes || {})
+      .filter(([k, v]) => v?.status === NOT_TAKEN && !tasks.some(t => t.node_key === k))
+      .map(([k, v]) => ({ key: k, status: v.status, reason: v.reason }));
   const facts = [
     run.started_at ? `${pt('duration')}: ${formatDuration(runDurationSeconds(run))}` : null,
     report?.cost?.usd != null ? `${pt('cost')}: ${formatCost(report.cost.usd)}` : null,
@@ -272,11 +286,12 @@ export function RunDetail({ room, token, pipeline, runId, refreshTick, onBack, o
           </div>
           {tasks.length === 0 && <p className="text-xs" style={{ color: 'var(--text-muted)' }}>{pt('noTasks')}</p>}
           {tasks.map(t => <TaskRow key={t.id} task={t} />)}
-          {report?.nodes?.some(r => !r.task_id) && (
+          {taskless.length > 0 && (
             <div className="flex flex-col gap-0.5">
-              {report.nodes.filter(r => !r.task_id).map((r, i) => (
-                <p key={i} className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  <span className="font-mono">{r.key}</span> — {r.status}{r.reason ? ` (${r.reason})` : ''}
+              {taskless.map((r, i) => (
+                <p key={i} className="text-[11px]" style={{ color: 'var(--text-muted)' }} data-testid="pipeline-run-taskless" data-status={r.status}>
+                  <span className="font-mono">{r.key}</span> — {r.status === NOT_TAKEN ? pt('notTaken') : r.status}
+                  {r.reason ? ` (${r.reason})` : r.status === NOT_TAKEN ? ` (${pt('notTakenReason')})` : ''}
                 </p>
               ))}
             </div>

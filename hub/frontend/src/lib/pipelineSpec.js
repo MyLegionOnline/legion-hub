@@ -10,6 +10,9 @@ export const NODE_APPROVAL = 'approval';
 export const NODE_GROUP = 'group';
 export const MAX_GROUP_ITEMS = 20;
 export const KEY_RE = /^[a-z][a-z0-9_]{0,39}$/;
+export const MAX_WHEN_CHARS = 500;
+// A node whose `when` was false: done, no work, transparent to dependents.
+export const NOT_TAKEN = 'not_taken';
 
 export const DEFAULT_SETTINGS = {
   final_review: true,
@@ -20,9 +23,9 @@ export const DEFAULT_SETTINGS = {
 };
 
 const ALLOWED = {
-  [NODE_AGENT]: ['key', 'type', 'title', 'depends_on', 'join', 'role', 'prompt', 'output_schema', 'retries', 'timeout_min'],
-  [NODE_APPROVAL]: ['key', 'type', 'title', 'depends_on', 'join', 'prompt', 'timeout_min', 'on_timeout'],
-  [NODE_GROUP]: ['key', 'type', 'title', 'depends_on', 'join', 'for_each', 'max_items', 'nodes', 'output'],
+  [NODE_AGENT]: ['key', 'type', 'title', 'depends_on', 'join', 'when', 'role', 'prompt', 'output_schema', 'retries', 'timeout_min'],
+  [NODE_APPROVAL]: ['key', 'type', 'title', 'depends_on', 'join', 'when', 'prompt', 'timeout_min', 'on_timeout'],
+  [NODE_GROUP]: ['key', 'type', 'title', 'depends_on', 'join', 'when', 'for_each', 'max_items', 'nodes', 'output'],
 };
 
 export function emptySpec() {
@@ -72,7 +75,7 @@ export function newNode(spec, type, { inGroup = false } = {}) {
 /** Change a node's type, dropping fields the new type does not allow. */
 export function changeNodeType(spec, node, type) {
   const base = newNode(spec, type);
-  const kept = { ...base, key: node.key, title: node.title, depends_on: node.depends_on || [] };
+  const kept = { ...base, key: node.key, title: node.title, depends_on: node.depends_on || [], when: node.when };
   if (node.prompt && type !== NODE_GROUP) kept.prompt = node.prompt;
   const out = {};
   for (const k of ALLOWED[type]) if (kept[k] !== undefined) out[k] = kept[k];
@@ -86,6 +89,7 @@ export function cleanSpec(spec) {
     for (const [k, v] of Object.entries(n)) {
       if (v === '' && k !== 'prompt' && k !== 'for_each') continue;
       if (v === null || v === undefined) continue;
+      if (k === 'when' && typeof v === 'string' && !v.trim()) continue; // empty = no condition
       if (k === 'depends_on' && Array.isArray(v) && v.length === 0) continue;
       if (k === 'join' && v === 'all') continue;
       if (k === 'nodes' && n.type === NODE_GROUP) { out.nodes = v.map(cleanNode); continue; }
@@ -102,15 +106,23 @@ export function cleanSpec(spec) {
   };
 }
 
-/** Rename a node key; update depends_on and group output pointing at it. */
+/** *when* with references to node *oldKey* pointed at *newKey*. */
+export function renameInWhen(when, oldKey, newKey) {
+  if (typeof when !== 'string') return when;
+  const re = new RegExp(`(^|[^\\w.])nodes\\.${oldKey}(?![\\w])`, 'g');
+  return when.replace(re, `$1nodes.${newKey}`);
+}
+
+/** Rename a node key; update depends_on, conditions and group output pointing at it. */
 export function renameKey(spec, oldKey, newKey) {
   const fix = (deps) => (deps || []).map(d => (d === oldKey ? newKey : d));
+  const fixWhen = (o) => (o.when ? { ...o, when: renameInWhen(o.when, oldKey, newKey) } : o);
   return {
     ...spec,
     nodes: (spec.nodes || []).map(n => {
-      const out = { ...n, key: n.key === oldKey ? newKey : n.key, depends_on: fix(n.depends_on) };
+      const out = fixWhen({ ...n, key: n.key === oldKey ? newKey : n.key, depends_on: fix(n.depends_on) });
       if (n.type === NODE_GROUP) {
-        out.nodes = (n.nodes || []).map(c => ({ ...c, key: c.key === oldKey ? newKey : c.key, depends_on: fix(c.depends_on) }));
+        out.nodes = (n.nodes || []).map(c => fixWhen({ ...c, key: c.key === oldKey ? newKey : c.key, depends_on: fix(c.depends_on) }));
         if (n.output === oldKey) out.output = newKey;
         if (typeof n.for_each === 'string' && n.for_each.startsWith(`nodes.${oldKey}.`)) {
           out.for_each = `nodes.${newKey}.${n.for_each.slice(`nodes.${oldKey}.`.length)}`;
@@ -284,6 +296,32 @@ export function availableRefs(spec, key, groupKey = null) {
   return refs;
 }
 
+/** References a `when` of node *key* can use: the prompt's, without braces. */
+export function whenRefs(spec, key, groupKey = null) {
+  return availableRefs(spec, key, groupKey).map(r => r.slice(2, -2));
+}
+
+/**
+ * The light client check of a `when` (the backend validator judges the rest):
+ * null when fine or empty (= no condition), else a message key of pipelinesI18n.
+ */
+export function whenProblem(when) {
+  if (typeof when !== 'string' || !when.trim()) return null;
+  if (when.includes('{{') || when.includes('}}')) return 'whenNoBraces';
+  if (when.length > MAX_WHEN_CHARS) return 'whenTooLong';
+  return null;
+}
+
+/** [{node: 'repair' | 'group.child', when}] — every conditional step of *spec*. */
+export function specConditions(spec) {
+  const out = [];
+  for (const n of spec?.nodes || []) {
+    if (n?.when) out.push({ node: n.key, when: n.when });
+    if (n?.type === NODE_GROUP) for (const c of n.nodes || []) if (c?.when) out.push({ node: `${n.key}.${c.key}`, when: c.when });
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Validator errors → fields
 // ---------------------------------------------------------------------------
@@ -331,8 +369,17 @@ export function graphLayout(spec) {
   return out;
 }
 
-/** Aggregate task states per top-level node key (a group's children roll up into it). */
-export function nodeStatesFromTasks(spec, tasks) {
+/** A task closed because its `when` was false (a group child's copy). */
+export function taskNotTaken(task) {
+  return task?.stop_reason === NOT_TAKEN && task?.state === 'completed';
+}
+
+/**
+ * Aggregate task states per top-level node key (a group's children roll up into it).
+ * *runNodes* (the run's `nodes`: key → {status}) adds the steps that never got a
+ * task: a top-level step whose `when` was false is `not_taken`.
+ */
+export function nodeStatesFromTasks(spec, tasks, runNodes = null) {
   const parent = {};
   for (const n of spec?.nodes || []) {
     parent[n.key] = n.key;
@@ -343,10 +390,16 @@ export function nodeStatesFromTasks(spec, tasks) {
     if (t.state === 'continued') continue;
     const k = parent[t.node_key] || t.node_key;
     if (!k) continue;
-    (out[k] = out[k] || []).push(t.state);
+    (out[k] = out[k] || []).push(taskNotTaken(t) ? NOT_TAKEN : t.state);
   }
   const summary = {};
-  for (const [k, states] of Object.entries(out)) {
+  for (const [k, info] of Object.entries(runNodes || {})) {
+    if (info?.status === NOT_TAKEN && !out[k]) summary[k] = NOT_TAKEN;
+  }
+  for (const [k, all] of Object.entries(out)) {
+    // Not taken copies count as done next to taken ones; all not taken = not taken.
+    const states = all.some(s => s !== NOT_TAKEN) ? all.map(s => (s === NOT_TAKEN ? 'completed' : s)) : null;
+    if (!states) { summary[k] = NOT_TAKEN; continue; }
     if (states.some(s => s === 'failed')) summary[k] = 'failed';
     else if (states.some(s => ['in_progress', 'assigned', 'waiting_review', 'draft'].includes(s))) summary[k] = 'running';
     else if (states.some(s => s === 'blocked')) summary[k] = 'blocked';

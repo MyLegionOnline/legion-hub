@@ -220,7 +220,7 @@ async def test_merge_removes_the_tree_only_after_a_clean_merge(monkeypatch):
         task.worktree = None
         return True
 
-    async def _merge(room_id, task, db):
+    async def _merge(room_id, task, db, **_):
         order.append("merge")
         return {"ok": True}
 

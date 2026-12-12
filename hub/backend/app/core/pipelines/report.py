@@ -47,6 +47,8 @@ CARD_MAX_FAILURES = 5
 _OK_STATES = frozenset({TaskState.COMPLETED.value, TaskState.APPROVED.value})
 # run.state["nodes"][key]["status"] values that mean "did not run".
 _BAD_NODE_STATUSES = frozenset({"skipped", "failed", "cancelled"})
+# A node whose ``when`` was false: done, nothing to do, not a failure.
+NOT_TAKEN = "not_taken"
 
 
 def _aware(value: Optional[datetime]) -> Optional[datetime]:
@@ -144,7 +146,14 @@ def _node_order(spec: dict) -> dict[str, tuple[int, Optional[str]]]:
     return order
 
 
+def _not_taken(task: Task) -> bool:
+    # A group child closed because its ``when`` was false for the copy (runs.py).
+    return task.stop_reason == NOT_TAKEN and task.state.value in _OK_STATES
+
+
 def _reason(task: Task) -> Optional[str]:
+    if _not_taken(task):
+        return None
     if task.state == TaskState.SKIPPED:
         return task.stop_reason or "dependency_failed"
     if task.state.value in _OK_STATES:
@@ -193,7 +202,7 @@ def _node_rows(
             "task_id": str(task.id),
             "title": task.title,
             "type": pspec.NODE_APPROVAL if task.checkpoint_kind else pspec.NODE_AGENT,
-            "status": task.state.value,
+            "status": NOT_TAKEN if _not_taken(task) else task.state.value,
             "reason": _reason(task),
             "attempts": 1 + int(task.retry_count or 0) + int(task.auto_retry_count or 0),
             "duration_s": _seconds(started, closed),
@@ -238,7 +247,9 @@ def _untasked_rows(spec: dict, state: dict, tasks: Iterable[Task]) -> list[Posit
 
 
 def _is_failure(row: dict) -> bool:
-    return row["status"] not in _OK_STATES and row["status"] not in ("empty", "pending", "materialized")
+    return row["status"] not in _OK_STATES and row["status"] not in (
+        "empty", "pending", "materialized", NOT_TAKEN,
+    )
 
 
 async def build_report(
@@ -348,6 +359,12 @@ def finished_text(report: dict) -> str:
     duration = report.get("duration_s")
     if duration is not None:
         parts.append(f"Duration {duration // 60} min {duration % 60} s.")
+    counts = report.get("counts") or {}
+    not_taken = int(counts.get(NOT_TAKEN) or 0)
+    if not_taken:
+        done = sum(int(counts.get(s) or 0) for s in _OK_STATES)
+        parts.append(f"{done}/{len(report.get('nodes') or [])} nodes done · "
+                     f"{not_taken} not taken.")
     usd = (report.get("cost") or {}).get("usd")
     if usd:
         parts.append(f"Cost ${usd:.4f}.")

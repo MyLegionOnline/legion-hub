@@ -51,6 +51,25 @@ class RoomGoal(SQLModel, table=True):
     # publishing never changes ``review_state``, and the goal still completes
     # only on approve → merge into ``dev``.
     review_branch_pushed_at: Optional[datetime] = Field(default=None)
+    # internal design notes E3 — the ``goal/<id> → working
+    # branch`` merge hit a real conflict. Same values as ``Task.divergence_state``:
+    # NULL | "detected" | "reviewing" | "reviewed" | "resolved"; drives the
+    # "Divergence review" button on the goal node and the review card.
+    divergence_state: Optional[str] = Field(
+        default=None,
+        sa_column=Column("divergence_state", String, nullable=True),
+    )
+    # E6: NULL / "conflict" | "checks_failed" — see ``Task.divergence_kind``.
+    divergence_kind: Optional[str] = Field(
+        default=None,
+        sa_column=Column("divergence_kind", String, nullable=True),
+    )
+    # The goal-less task (based on the working branch) the "rework" resolution
+    # spun to fold the goal branch in. The goal completes once it lands.
+    divergence_rework_task_id: Optional[UUID] = Field(
+        default=None,
+        sa_column=Column("divergence_rework_task_id", Uuid, nullable=True),
+    )
     # internal design notes Stage 0: the user↔ChatMaster session this
     # goal was formed in (mirrors ``Task.origin_session_id``). Used to bind the
     # goal to its ``.legion/plans/goal-{id}.md`` dialogue archive without

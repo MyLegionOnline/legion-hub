@@ -13,6 +13,9 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -140,6 +143,16 @@ class MainBranchProtectedError(RuntimeError):
     internal design notes §0.1 invariant: neither an agent nor an auto-merge
     ever writes to `main`. Only an explicit human action (revert / restore,
     or the `dev → main` promotion gate) passes ``allow_main_commit=True``.
+    """
+
+
+class BranchProtectedError(MainBranchProtectedError):
+    """An agent's file write in a task would commit on a branch it must not move.
+
+    internal design notes E5: in a task, HEAD on the room's
+    working branch (a gate merge left it there, a live dialogue holds it) means
+    the commit would bypass the task's merge path. The caller names those
+    branches in ``protected_branches``; the endpoints answer 409 as for ``main``.
     """
 
 # Flags applied to every git invocation to avoid dubious-ownership errors and
@@ -973,8 +986,12 @@ def git_commit(
     only_path: Optional[str] = None,
     report: Optional[dict] = None,
     tree: Optional[str] = None,
+    protected_branches: Optional[list[str]] = None,
 ) -> Optional[str]:
     """Stage everything and commit. Returns new HEAD sha, or None if nothing changed.
+
+    ``protected_branches`` (an agent's write in a task: the working branch)
+    raises ``BranchProtectedError`` when HEAD is on one of them.
 
     ``tree`` (``<task8>``) commits in that task's own worktree — its branch,
     its index — and never touches the room's shared HEAD.
@@ -998,11 +1015,17 @@ def git_commit(
         if not (root / ".git").is_dir():
             git_init(room_id)
 
-    if not allow_main_commit and git_current_branch(room_id, tree=tree) == RELEASE_BRANCH:
+    current = git_current_branch(room_id, tree=tree)
+    if not allow_main_commit and current == RELEASE_BRANCH:
         raise MainBranchProtectedError(
             "refusing to commit on `main`: agent and auto commits must target "
             f"a task branch or `{working_branch_of(root)}` "
             "(internal design notes §0.1)"
+        )
+    if current and protected_branches and current in protected_branches:
+        raise BranchProtectedError(
+            f"refusing to commit on `{current}`: a task's changes reach it only "
+            "through Legion's merge of the task branch"
         )
 
     if only_path:
@@ -2365,10 +2388,15 @@ def git_list_branches(room_id: str, bases: dict[str, str]) -> list[dict]:
     records.
 
     Each item:
-      name, sha, committed_at, base, ahead, behind, merged
+      name, sha, committed_at, base, ahead, behind, merged, base_missing
 
     Branches not in ``bases`` get base=None, ahead=None, behind=None,
     merged=None (shown, not hidden — we don't know their history).
+
+    A base that does not resolve (a deleted goal branch the backend still
+    records) gives ``base_missing=True`` with the counts left None — never a
+    silent None the panel would read as "not merged"
+    (internal design notes E1).
 
     Pure read operation — no HEAD movement, no _serialized needed.
     """
@@ -2385,6 +2413,14 @@ def git_list_branches(room_id: str, bases: dict[str, str]) -> list[dict]:
     if r.returncode != 0:
         logger.warning("git_list_branches for-each-ref failed for room %s: %s", room_id, r.stderr[:300])
         return []
+
+    base_exists: dict[str, bool] = {}
+
+    def _base_resolves(ref: str) -> bool:
+        if ref not in base_exists:
+            check = _run(["rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"], cwd=root)
+            base_exists[ref] = check.returncode == 0
+        return base_exists[ref]
 
     result = []
     for line in r.stdout.splitlines():
@@ -2409,8 +2445,11 @@ def git_list_branches(room_id: str, bases: dict[str, str]) -> list[dict]:
         ahead: Optional[int] = None
         behind: Optional[int] = None
         merged: Optional[bool] = None
+        base_missing = False
 
-        if base is not None:
+        if base is not None and not _base_resolves(base):
+            base_missing = True
+        elif base is not None:
             r_ahead = _run(
                 ["rev-list", "--count", f"{base}..{name}"], cwd=root
             )
@@ -2433,6 +2472,7 @@ def git_list_branches(room_id: str, bases: dict[str, str]) -> list[dict]:
             "ahead": ahead,
             "behind": behind,
             "merged": merged,
+            "base_missing": base_missing,
         })
 
     return result
@@ -3115,6 +3155,226 @@ def git_discard_branch(room_id: str, branch: str, working_branch: Optional[str] 
     return {"ok": True, "deleted": True, "backup_ref": backup_ref, "stderr": ""}
 
 
+@_serialized(busy_dict=True)
+def git_discard_branches(
+    room_id: str,
+    names: list[str],
+    *,
+    only_if_ancestor_of: Optional[str] = None,
+    working_branch: Optional[str] = None,
+) -> dict:
+    """Discard several branches under one lock, each with a backup tag.
+
+    internal design notes E1 (R1) — deleting a goal branch
+    takes along its task branches that are already in it. With
+    ``only_if_ancestor_of`` set, a branch other than that anchor is discarded
+    only when its tip is an ancestor of the anchor's tip (its work is in the
+    anchor); the rest are kept. The ancestry is decided before anything is
+    deleted, so the anchor itself may be in ``names``.
+
+    Returns ``{ok, deleted, kept, backup_refs, busy, stderr}``: ``deleted`` the
+    names gone now, ``kept`` the names left (not an ancestor, missing, or a
+    failed delete — ``stderr`` says why for failures).
+    """
+    root = _workspace_root(room_id)
+    if not (root / ".git").is_dir():
+        return {"ok": False, "deleted": [], "kept": list(names), "backup_refs": {}, "stderr": "no git repo"}
+
+    ordered: list[str] = []
+    for name in names:
+        if name and name not in ordered:
+            ordered.append(name)
+
+    to_discard: list[str] = []
+    kept: list[str] = []
+    anchor_exists = bool(only_if_ancestor_of) and git_branch_exists(room_id, only_if_ancestor_of)
+    for name in ordered:
+        if not git_branch_exists(room_id, name):
+            kept.append(name)
+            continue
+        if only_if_ancestor_of and name != only_if_ancestor_of:
+            if not anchor_exists:
+                kept.append(name)
+                continue
+            anc = _run(
+                ["merge-base", "--is-ancestor", f"refs/heads/{name}", f"refs/heads/{only_if_ancestor_of}"],
+                cwd=root,
+            )
+            if anc.returncode != 0:
+                kept.append(name)
+                continue
+        to_discard.append(name)
+
+    # The anchor goes last: the others were measured against it above, and a
+    # failure on it must not leave its tasks deleted with the anchor still there.
+    if only_if_ancestor_of in to_discard:
+        to_discard.remove(only_if_ancestor_of)
+        to_discard.append(only_if_ancestor_of)
+
+    deleted: list[str] = []
+    backup_refs: dict[str, str] = {}
+    errors: list[str] = []
+    for name in to_discard:
+        res = git_discard_branch(room_id, name, working_branch)
+        if res.get("backup_ref"):
+            backup_refs[name] = res["backup_ref"]
+        if res.get("ok") and res.get("deleted"):
+            deleted.append(name)
+        else:
+            kept.append(name)
+            if res.get("stderr"):
+                errors.append(f"{name}: {res['stderr']}")
+    return {
+        "ok": not errors,
+        "deleted": deleted,
+        "kept": kept,
+        "backup_refs": backup_refs,
+        "stderr": "\n".join(errors)[:4096],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Merged-branch cleanup (internal design notes E4)
+# ---------------------------------------------------------------------------
+
+
+def _worktree_branches(root: Path) -> set[str]:
+    """Branches checked out in a linked worktree (never the main tree's HEAD:
+    ``git_discard_branch`` steps the main tree off its branch itself)."""
+    r = _run(["worktree", "list", "--porcelain"], cwd=root)
+    if r.returncode != 0:
+        return set()
+    out: set[str] = set()
+    blocks = r.stdout.replace("\r\n", "\n").split("\n\n")
+    for block in blocks[1:]:  # the first block is the main working tree
+        for line in block.strip().splitlines():
+            key, _, value = line.partition(" ")
+            if key == "branch" and value.startswith("refs/heads/"):
+                out.add(value[len("refs/heads/"):])
+    return out
+
+
+def _is_ancestor(root: Path, ref: str, of: str) -> bool:
+    r = _run(["merge-base", "--is-ancestor", ref, of], cwd=root)
+    return r.returncode == 0
+
+
+def _merged_into(root: Path, name: str, base: Optional[str], working: str) -> Optional[str]:
+    """The ref ``name`` is fully contained in: its base first, then the working branch."""
+    tip = f"refs/heads/{name}"
+    for target in (base, working):
+        if not target or target == name:
+            continue
+        if _commit_sha(root, target) is None:
+            continue
+        if _is_ancestor(root, tip, target):
+            return target
+    return None
+
+
+def git_merged_branches(
+    room_id: str, bases: dict[str, str], working_branch: Optional[str] = None,
+) -> dict:
+    """Local branches whose work is already in their base or in the working branch.
+
+    Pure read. ``bases`` is the backend's branch → base map (the same one the
+    branch tree uses); a branch without a base is measured against the working
+    branch only. ``main`` and the working branch are never listed.
+
+    Returns ``{working_branch, working_sha, branches: [{name, sha, base,
+    merged_into, worktree}]}`` — every local branch, ``merged_into`` None when
+    its work is not fully in either; ``worktree`` True when a linked worktree
+    (a task tree) has it checked out.
+    """
+    root = _workspace_root(room_id)
+    if not (root / ".git").is_dir():
+        return {"working_branch": working_branch, "working_sha": None, "branches": []}
+    integration = _working_branch_arg(root, working_branch)
+    r = _run(
+        ["for-each-ref", "--format=%(refname:short)%09%(objectname)", "refs/heads"],
+        cwd=root,
+    )
+    if r.returncode != 0:
+        return {"working_branch": integration, "working_sha": None, "branches": []}
+    held = _worktree_branches(root)
+    out: list[dict] = []
+    for line in r.stdout.splitlines():
+        name, _, sha = line.strip().partition("\t")
+        if not name or name in (RELEASE_BRANCH, integration):
+            continue
+        if name.rsplit("/", 1)[-1] in _PSEUDO_REF_BRANCH_NAMES:
+            continue
+        base = bases.get(name)
+        out.append({
+            "name": name,
+            "sha": sha,
+            "base": base,
+            "merged_into": _merged_into(root, name, base, integration),
+            "worktree": name in held,
+        })
+    return {
+        "working_branch": integration,
+        "working_sha": _commit_sha(root, integration),
+        "branches": out,
+    }
+
+
+@_serialized(busy_dict=True)
+def git_discard_merged_branches(
+    room_id: str, targets: dict[str, Optional[str]], working_branch: Optional[str] = None,
+) -> dict:
+    """Discard branches whose work is in their base or the working branch.
+
+    The cleanup's apply step: ``targets`` maps name → base. Under the room lock
+    every branch is checked again before anything is deleted — still merged,
+    not held by a worktree, not ``main`` or the working branch — so a branch
+    that got new commits since the dry run stays. Each deleted branch gets a
+    backup tag under ``refs/legion/trash/``.
+
+    Returns ``{ok, deleted, kept: [{name, reason}], backup_refs, busy, stderr}``.
+    """
+    root = _workspace_root(room_id)
+    if not (root / ".git").is_dir():
+        return {"ok": False, "deleted": [], "kept": [], "backup_refs": {}, "stderr": "no git repo"}
+    integration = _working_branch_arg(root, working_branch)
+    held = _worktree_branches(root)
+
+    to_discard: list[str] = []
+    kept: list[dict] = []
+    for name, base in targets.items():
+        if not name or name in (RELEASE_BRANCH, integration):
+            kept.append({"name": name, "reason": "protected"})
+        elif not git_branch_exists(room_id, name):
+            kept.append({"name": name, "reason": "gone"})
+        elif name in held:
+            kept.append({"name": name, "reason": "worktree"})
+        elif _merged_into(root, name, base, integration) is None:
+            kept.append({"name": name, "reason": "not_merged"})
+        else:
+            to_discard.append(name)
+
+    deleted: list[str] = []
+    backup_refs: dict[str, str] = {}
+    errors: list[str] = []
+    for name in to_discard:
+        res = git_discard_branch(room_id, name, integration)
+        if res.get("backup_ref"):
+            backup_refs[name] = res["backup_ref"]
+        if res.get("ok") and res.get("deleted"):
+            deleted.append(name)
+        else:
+            kept.append({"name": name, "reason": "failed"})
+            if res.get("stderr"):
+                errors.append(f"{name}: {res['stderr']}")
+    return {
+        "ok": not errors,
+        "deleted": deleted,
+        "kept": kept,
+        "backup_refs": backup_refs,
+        "stderr": "\n".join(errors)[:4096],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Task worktrees (internal design notes, E0)
 # ---------------------------------------------------------------------------
@@ -3514,3 +3774,487 @@ def worktree_list(room_id: str) -> list[dict]:
         out.append(entry)
     out.sort(key=lambda e: e["task8"])
     return out
+
+
+# ---------------------------------------------------------------------------
+# Guarded refs (internal design notes E5, R3)
+# ---------------------------------------------------------------------------
+#
+# An agent in a task works on ``task/<id>``. Its bash runs git directly in the
+# room container, and nothing kept it from ``git checkout dev && git merge …``:
+# the working branch moved past Legion's merge path (no Gate, no checks) and
+# the task branch diverged from it. The backend takes a snapshot of the refs
+# the task must not move before each synchronous bash call and hands it back
+# afterwards; whatever moved is backed up under ``refs/legion/trash/`` and
+# rolled back, and HEAD goes back to the task branch.
+#
+# Legion itself may move those refs while the command runs (another task's
+# merge, a promotion). Every such move happens under the room git lock, so a
+# lock watcher records what each locked operation changed: the rollback
+# target of a ref is the last value Legion gave it, not the snapshot's.
+
+_REF_GUARD_TTL = 1800.0  # a guard the backend never handed back is dropped
+_ref_guards: dict[str, dict[str, dict]] = {}
+_ref_guards_mutex = threading.Lock()
+_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+
+
+def _local_heads(root: Path) -> Optional[dict[str, str]]:
+    """``{branch: sha}`` for every local branch; ``None`` when git failed."""
+    r = _run(["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/"], cwd=root)
+    if r.returncode != 0:
+        return None
+    out: dict[str, str] = {}
+    for line in r.stdout.splitlines():
+        sha, _, ref = line.strip().partition(" ")
+        if ref.startswith("refs/heads/"):
+            out[ref[len("refs/heads/"):]] = sha
+    return out
+
+
+def _ref_is_guarded(name: str, task_branch: Optional[str], working_branch: str) -> bool:
+    """The refs an agent in ``task_branch`` must leave alone."""
+    if not name or name == task_branch:
+        return False
+    return name in (RELEASE_BRANCH, working_branch) or name.startswith(("goal/", "task/"))
+
+
+def _live_guards(room_id: str) -> list[dict]:
+    now = time.monotonic()
+    with _ref_guards_mutex:
+        guards = _ref_guards.get(room_id)
+        if not guards:
+            return []
+        for token in [t for t, g in guards.items() if now - g["created"] > _REF_GUARD_TTL]:
+            guards.pop(token, None)
+        if not guards:
+            _ref_guards.pop(room_id, None)
+            return []
+        return list(guards.values())
+
+
+def _ref_watch_before(room_id: str) -> Optional[dict[str, str]]:
+    if not _live_guards(room_id):
+        return None
+    root = _workspace_root(room_id)
+    if not (root / ".git").is_dir():
+        return None
+    return _local_heads(root)
+
+
+def _ref_watch_after(room_id: str, before: dict[str, str]) -> None:
+    after = _local_heads(_workspace_root(room_id))
+    if after is None:
+        return
+    changed = [n for n in set(before) | set(after) if before.get(n) != after.get(n)]
+    if not changed:
+        return
+    with _ref_guards_mutex:
+        for guard in (_ref_guards.get(room_id) or {}).values():
+            for name in changed:
+                if not _ref_is_guarded(name, guard["task_branch"], guard["working_branch"]):
+                    continue
+                if name in after:
+                    guard["marks"][name] = after[name]
+                else:
+                    guard["marks"].pop(name, None)
+
+
+from app import git_lock as _git_lock  # noqa: E402
+
+_git_lock.set_ref_watch(_ref_watch_before, _ref_watch_after)
+
+
+# The guard sits in front of every bash call of a task: it must not hold the
+# agent for a minute behind a long push. Busy → no snapshot (the command runs
+# unguarded) / no rollback (logged).
+_GUARD_SNAPSHOT_LOCK_TIMEOUT = 5.0
+_GUARD_RESTORE_LOCK_TIMEOUT = 30.0
+
+
+def _busy_guard(exc: GitWorkspaceBusyError) -> dict:
+    return {"ok": False, "busy": True, "moved": [], "stderr": str(exc)}
+
+
+def git_snapshot_guarded_refs(
+    room_id: str, task_branch: str, working_branch: Optional[str] = None,
+) -> dict:
+    """Record the refs an agent in ``task_branch`` must not move.
+
+    Guarded: ``main``, the working branch, every ``goal/*`` and every other
+    ``task/*``. Returns ``{ok, token, refs, task_branch, working_branch}``;
+    hand the whole dict to ``git_restore_guarded_refs`` after the command.
+    """
+    try:
+        with room_git_lock(room_id, timeout=_GUARD_SNAPSHOT_LOCK_TIMEOUT):
+            return _snapshot_guarded_refs(room_id, task_branch, working_branch)
+    except GitWorkspaceBusyError as exc:
+        return _busy_guard(exc)
+
+
+def _snapshot_guarded_refs(
+    room_id: str, task_branch: str, working_branch: Optional[str],
+) -> dict:
+    root = _workspace_root(room_id)
+    if not task_branch or not (root / ".git").is_dir():
+        return {"ok": False, "stderr": "no git repo or no task branch"}
+    working = _working_branch_arg(root, working_branch)
+    heads = _local_heads(root)
+    if heads is None:
+        return {"ok": False, "stderr": "could not list branches"}
+    refs = {n: sha for n, sha in heads.items() if _ref_is_guarded(n, task_branch, working)}
+    token = uuid.uuid4().hex
+    with _ref_guards_mutex:
+        _ref_guards.setdefault(room_id, {})[token] = {
+            "task_branch": task_branch,
+            "working_branch": working,
+            "marks": dict(refs),
+            "created": time.monotonic(),
+        }
+    return {
+        "ok": True, "token": token, "refs": refs,
+        "task_branch": task_branch, "working_branch": working,
+    }
+
+
+def _worktree_branch_paths(root: Path) -> dict[str, Path]:
+    """``{branch: path}`` of every worktree (the shared one included) with a branch out."""
+    r = _run(["worktree", "list", "--porcelain"], cwd=root)
+    out: dict[str, Path] = {}
+    if r.returncode != 0:
+        return out
+    for block in r.stdout.replace("\r\n", "\n").split("\n\n"):
+        fields: dict[str, str] = {}
+        for line in block.strip().splitlines():
+            key, _, value = line.partition(" ")
+            fields[key] = value
+        branch, path = fields.get("branch", ""), fields.get("worktree")
+        if path and branch.startswith("refs/heads/") and "prunable" not in fields:
+            out[branch[len("refs/heads/"):]] = Path(path)
+    return out
+
+
+def _snapshot_marks(snapshot: dict, task_branch: Optional[str], working: str) -> dict[str, str]:
+    """The refs of a snapshot that came back without a live guard (workspaced restarted)."""
+    out: dict[str, str] = {}
+    for name, sha in (snapshot.get("refs") or {}).items():
+        if (
+            isinstance(name, str) and isinstance(sha, str) and _SHA_RE.match(sha)
+            and _BRANCH_NAME_RE.match(name) and ".." not in name
+            and _ref_is_guarded(name, task_branch, working)
+        ):
+            out[name] = sha
+    return out
+
+
+def git_restore_guarded_refs(
+    room_id: str,
+    snapshot: dict,
+    task_branch: Optional[str] = None,
+    tree: Optional[str] = None,
+) -> dict:
+    """Roll back the guarded refs the agent moved since ``snapshot``.
+
+    Each moved ref: its current tip goes to ``refs/legion/trash/`` and the ref
+    returns to the last value Legion gave it. A ref checked out in a worktree is
+    reset with ``--keep`` there, so that tree's uncommitted files survive. HEAD
+    of the task's tree (``tree``, else the shared one) goes back to
+    ``task_branch``; uncommitted changes that block the switch are backed up
+    (``git stash create``) before a forced checkout. A ref the agent created is
+    left alone — creating is not moving.
+
+    Returns ``{ok, moved, backups, head_restored, head_backup, failed}``.
+    """
+    try:
+        with room_git_lock(room_id, timeout=_GUARD_RESTORE_LOCK_TIMEOUT):
+            return _restore_guarded_refs(room_id, snapshot, task_branch, tree)
+    except GitWorkspaceBusyError as exc:
+        logger.warning("restore_guarded_refs: room %s busy, moved refs not checked", room_id)
+        return _busy_guard(exc)
+
+
+def _restore_guarded_refs(
+    room_id: str, snapshot: dict, task_branch: Optional[str], tree: Optional[str],
+) -> dict:
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    task_branch = task_branch or snapshot.get("task_branch")
+    token = snapshot.get("token")
+    with _ref_guards_mutex:
+        guards = _ref_guards.get(room_id) or {}
+        guard = guards.pop(token, None) if isinstance(token, str) else None
+        if not guards:
+            _ref_guards.pop(room_id, None)
+    result: dict = {
+        "ok": True, "moved": [], "backups": [], "head_restored": False,
+        "head_backup": None, "failed": [],
+    }
+    root = _workspace_root(room_id)
+    if not (root / ".git").is_dir():
+        return {**result, "ok": False, "stderr": "no git repo"}
+    working = _working_branch_arg(root, snapshot.get("working_branch"))
+    if guard is not None:
+        marks = dict(guard["marks"])
+    else:
+        marks = _snapshot_marks(snapshot, task_branch, working)
+    heads = _local_heads(root)
+    if heads is None:
+        return {**result, "ok": False, "stderr": "could not list branches"}
+    moved = sorted(n for n, sha in marks.items() if heads.get(n) != sha)
+    result["moved"] = moved
+    if not moved:
+        return result
+
+    # HEAD first: a moved branch that is checked out cannot be rolled back
+    # under the agent's files, and the task must end up on its own branch.
+    head_root = _tree_root(room_id, tree) if tree else root
+    current = _run(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=head_root).stdout.strip() or None
+    if task_branch and current != task_branch and task_branch in heads:
+        co = _run(["checkout", task_branch], cwd=head_root)
+        if co.returncode != 0:
+            wip = _run(["stash", "create"], cwd=head_root).stdout.strip()
+            if wip:
+                backup_ref, saved = _backup_branch_tip(root, f"{current or 'HEAD'}-wip", wip)
+                if saved.returncode == 0:
+                    result["head_backup"] = backup_ref
+            co = _run(["checkout", "-f", task_branch], cwd=head_root)
+        result["head_restored"] = co.returncode == 0
+        if co.returncode != 0:
+            logger.warning(
+                "restore_guarded_refs: room %s could not return HEAD to %s: %s",
+                room_id, task_branch, co.stderr[:300],
+            )
+        if tree:
+            _hand_over_tree(room_id, tree)
+        else:
+            chown_workspace_tree(room_id)
+
+    checked_out = _worktree_branch_paths(root)
+    for name in moved:
+        target, tip = marks[name], heads.get(name)
+        backup_ref = None
+        if tip:
+            backup_ref, saved = _backup_branch_tip(root, name, tip)
+            if saved.returncode != 0:
+                result["failed"].append({"branch": name, "stderr": saved.stderr[:300]})
+                continue
+        holder = checked_out.get(name)
+        r = None
+        if holder is not None and tip:
+            r = _run(["reset", "--keep", target], cwd=holder)
+            if r.returncode != 0:
+                logger.warning(
+                    "restore_guarded_refs: room %s reset --keep %s in %s failed: %s",
+                    room_id, name, holder, r.stderr[:300],
+                )
+        if r is None or r.returncode != 0:
+            r = _run(["update-ref", f"refs/heads/{name}", target, tip or ""], cwd=root)
+        if r.returncode != 0:
+            result["failed"].append({"branch": name, "stderr": r.stderr[:300]})
+            continue
+        result["backups"].append({"branch": name, "backup_ref": backup_ref, "sha": tip, "restored_to": target})
+    result["ok"] = not result["failed"]
+    if result["backups"]:
+        logger.warning(
+            "restore_guarded_refs: room %s rolled back %s moved from task branch %s",
+            room_id, [b["branch"] for b in result["backups"]], task_branch,
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# internal design notes E6 — checks on the merge result
+# ---------------------------------------------------------------------------
+#
+# A clean textual merge can still break the build (two copies of one function
+# landing far apart in a file). The checks therefore run on the commit the
+# merge *would* produce: ``merge-tree --write-tree`` + ``commit-tree`` give that
+# commit without moving any branch, a ref under ``refs/legion/preview/`` keeps
+# it alive while the checks run in a throwaway detached worktree
+# (``.legion/wt/pv-<id>``), and both are dropped afterwards. The caller then
+# merges for real with ``expected_tips`` — the tips the preview was built from —
+# so a branch that moved during the checks is not merged unchecked.
+
+_PREVIEW_REF_PREFIX = "refs/legion/preview/"
+_PREVIEW_TREE_PREFIX = "pv-"
+# A preview (ref or tree) older than this is debris of an interrupted run.
+_PREVIEW_STALE_S = 6 * 3600
+_PREVIEW_ID_RE = re.compile(r"(\d{9,12})-[0-9a-f]{8}\Z")
+
+
+def _preview_id() -> str:
+    return f"{int(time.time())}-{uuid.uuid4().hex[:8]}"
+
+
+def preview_tree_name(preview_id: str) -> str:
+    """The task-tree name of a preview's worktree (``pv-<id>``)."""
+    return f"{_PREVIEW_TREE_PREFIX}{preview_id}"
+
+
+def _drop_stale_previews(room_id: str, root: Path, now: Optional[float] = None) -> list[str]:
+    """Remove preview refs and preview trees left behind by an interrupted run."""
+    now = time.time() if now is None else now
+    dropped: list[str] = []
+    r = _run(["for-each-ref", "--format=%(refname)", _PREVIEW_REF_PREFIX], cwd=root)
+    for ref in r.stdout.split() if r.returncode == 0 else []:
+        match = _PREVIEW_ID_RE.search(ref)
+        if match and now - int(match.group(1)) > _PREVIEW_STALE_S:
+            _run(["update-ref", "-d", ref], cwd=root)
+            dropped.append(ref)
+    wt = root / ".legion" / "wt"
+    try:
+        names = [p.name for p in wt.iterdir()] if wt.is_dir() and not wt.is_symlink() else []
+    except OSError:
+        names = []
+    for name in names:
+        if not name.startswith(_PREVIEW_TREE_PREFIX):
+            continue
+        match = _PREVIEW_ID_RE.search(name)
+        if match and now - int(match.group(1)) > _PREVIEW_STALE_S:
+            _remove_preview_tree_unlocked(root, name)
+            dropped.append(name)
+    return dropped
+
+
+@_serialized(busy_dict=True)
+def git_merge_preview(
+    room_id: str,
+    branch: str,
+    target: str,
+    *,
+    strategy: Literal["ours", "theirs"] | None = None,
+    message: Optional[str] = None,
+) -> dict:
+    """The commit ``merge --no-ff branch`` into ``target`` would give, without moving a ref.
+
+    Returns ``{ok, conflict, sha, ref, tree, tips: [target_sha, branch_sha],
+    same_tree_as_branch}``. ``conflict`` (with ``conflict_files``) when git
+    cannot merge the two textually; ``already_merged`` when ``branch`` is
+    already in ``target`` (no preview, nothing to check). ``strategy`` is the
+    ``-X`` option the real merge will use. The preview ref lives under
+    ``refs/legion/preview/`` until ``git_drop_merge_preview``.
+    """
+    root = _workspace_root(room_id)
+    failed = {"ok": False, "conflict": False, "sha": None}
+    if not (root / ".git").is_dir():
+        return {**failed, "stderr": "no git repo"}
+    if strategy not in (None, "ours", "theirs"):
+        return {**failed, "stderr": f"unknown merge strategy {strategy!r}"}
+    target_sha = _commit_sha(root, f"refs/heads/{target}")
+    if target_sha is None:
+        return {**failed, "stderr": f"branch {target!r} does not exist"}
+    branch_sha = _commit_sha(root, branch)
+    if branch_sha is None:
+        return {**failed, "stderr": f"branch {branch!r} does not exist"}
+    tips = [target_sha, branch_sha]
+    if _is_ancestor(root, branch_sha, target_sha):
+        return {"ok": True, "conflict": False, "already_merged": True, "sha": None, "tips": tips}
+
+    _drop_stale_previews(room_id, root)
+
+    args = ["merge-tree", "--write-tree", "--name-only", "--no-messages"]
+    if strategy:
+        args += ["-X", strategy]
+    args += [target_sha, branch_sha]
+    r = _run(args, cwd=root)
+    lines = [line for line in r.stdout.splitlines() if line.strip()]
+    if r.returncode == 1:
+        return {
+            "ok": False, "conflict": True, "sha": None, "tips": tips,
+            "conflict_files": lines[1:51],
+            "stderr": f"{branch} conflicts with {target}",
+        }
+    if r.returncode != 0 or not lines:
+        return {**failed, "tips": tips, "stderr": (r.stderr or r.stdout).strip()[:1000] or "merge-tree failed"}
+    tree = lines[0].strip()
+
+    msg = message or f"preview: merge {branch} → {target}"
+    commit = _run(["commit-tree", tree, "-p", target_sha, "-p", branch_sha, "-m", msg], cwd=root)
+    sha = commit.stdout.strip()
+    if commit.returncode != 0 or not sha:
+        return {**failed, "tips": tips, "stderr": (commit.stderr or "commit-tree failed").strip()[:1000]}
+
+    preview_id = _preview_id()
+    ref = f"{_PREVIEW_REF_PREFIX}{preview_id}"
+    saved = _run(["update-ref", ref, sha], cwd=root)
+    if saved.returncode != 0:
+        return {**failed, "tips": tips, "stderr": (saved.stderr or "update-ref failed").strip()[:1000]}
+    branch_tree = _run(["rev-parse", f"{branch_sha}^{{tree}}"], cwd=root).stdout.strip()
+    return {
+        "ok": True, "conflict": False, "sha": sha, "ref": ref, "id": preview_id,
+        "tree": tree, "tips": tips, "same_tree_as_branch": tree == branch_tree,
+    }
+
+
+@_serialized(busy_dict=True)
+def git_drop_merge_preview(room_id: str, ref: str) -> dict:
+    """Delete one preview ref (only ``refs/legion/preview/…``)."""
+    if not ref.startswith(_PREVIEW_REF_PREFIX) or ".." in ref:
+        return {"ok": False, "stderr": f"not a preview ref: {ref!r}"}
+    root = _workspace_root(room_id)
+    if not (root / ".git").is_dir():
+        return {"ok": True}
+    r = _run(["update-ref", "-d", ref], cwd=root)
+    return {"ok": r.returncode == 0, "stderr": r.stderr[:300]}
+
+
+@_serialized(busy_dict=False)
+def preview_tree_add(room_id: str, preview_id: str, sha: str) -> dict:
+    """A detached worktree on the preview commit for the checks to run in.
+
+    Lives at ``.legion/wt/pv-<id>`` like a task tree (same lock reason, so a
+    vanished directory is pruned the same way) and gets the main tree's
+    dependencies linked when the lock files match. Nothing else checks it out.
+    """
+    if not _PREVIEW_ID_RE.fullmatch(preview_id):
+        raise TaskTreeError(f"invalid preview id: {preview_id!r}")
+    name = preview_tree_name(preview_id)
+    root = _workspace_root(room_id)
+    if not (root / ".git").is_dir():
+        raise TaskTreeError("the room has no git repository yet", 404)
+    target = planned_tree_path(root, name)
+    if os.path.lexists(target):
+        raise TaskTreeError(f"preview tree {name} already exists", 409)
+    wt = root / ".legion" / "wt"
+    for part in (root / ".legion", wt):
+        if part.is_symlink():
+            raise TaskTreeError(f"{part.name} is a symbolic link; refusing to use it")
+    wt.mkdir(parents=True, exist_ok=True)
+    trees_dir(root)
+    r = _run(
+        ["worktree", "add", "--detach", "--lock", "--reason", _WORKTREE_LOCK_REASON, str(target), sha],
+        cwd=root,
+    )
+    if r.returncode != 0:
+        _remove_preview_tree_unlocked(root, name)
+        raise TaskTreeError((r.stderr or r.stdout).strip()[:500] or "git worktree add failed", 409)
+    if _relink_tree(target) is None:
+        _remove_preview_tree_unlocked(root, name)
+        raise TaskTreeError("git did not leave a usable .git file in the preview tree", 409)
+    linked = _link_dependencies(root, target)
+    _hand_over_tree(room_id, name)
+    return {"ok": True, "tree": name, "path": container_path(name), "linked": linked}
+
+
+def _remove_preview_tree_unlocked(root: Path, name: str) -> bool:
+    """Drop a preview tree and its admin entry; whatever the checks left in it goes."""
+    if not name.startswith(_PREVIEW_TREE_PREFIX):
+        return False
+    target = planned_tree_path(root, name)
+    if not os.path.lexists(target):
+        _prune_task_trees(root)
+        return True
+    admin = _tree_admin_name(target) if target.is_dir() and not target.is_symlink() else None
+    r = _run(["worktree", "remove", "--force", "--force", str(target)], cwd=root)
+    if r.returncode != 0 or os.path.lexists(target):
+        _rmtree_no_follow(target)
+        if admin:
+            entry = root / ".git" / "worktrees" / admin
+            if entry.is_dir() and not entry.is_symlink():
+                _rmtree_no_follow(entry)
+    _prune_task_trees(root)
+    return not os.path.lexists(target)
+
+
+@_serialized(busy_dict=False)
+def preview_tree_remove(room_id: str, name: str) -> dict:
+    return {"ok": _remove_preview_tree_unlocked(_workspace_root(room_id), name)}

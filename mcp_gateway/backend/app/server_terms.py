@@ -10,9 +10,14 @@ version (``/internal/server-terms/check``). Our Hub names the account in
 may say it. A self-hosted Hub's key is checked by the central wallet when the
 call is reserved (``account_keys.reserve``).
 
+A server that sends to the account's Telegram chat (``requires_link``) is
+asked about the same way: Market answers ``telegram_link_required`` until
+the chat is linked (internal design notes, stage 3).
+
 Fail-closed: no account, a refusal or Market not answering means no call.
-An acceptance is remembered for a minute per account and server, so a run of
-calls does not ask Market each time; a refusal is never remembered.
+An acceptance (with the link, where one is needed) is remembered for a minute
+per account and server, so a run of calls does not ask Market each time; a
+refusal is never remembered.
 """
 from __future__ import annotations
 
@@ -28,9 +33,12 @@ from app import config
 logger = logging.getLogger("mcp_gateway.server_terms")
 
 SERVER_TERMS_REQUIRED = "server_terms_required"
+TELEGRAM_LINK_REQUIRED = "telegram_link_required"
+#: Market's refusals that go up to the Hub as they are: the person has something to do in Market.
+REFUSALS = frozenset({SERVER_TERMS_REQUIRED, TELEGRAM_LINK_REQUIRED})
 ACCOUNT_HEADER = "X-Legion-Account-Id"
 
-#: (account id, terms slug) -> expires at.
+#: (account id, server slug) -> expires at.
 _accepted: dict[tuple[str, str], float] = {}
 
 
@@ -45,11 +53,11 @@ def _unavailable() -> HTTPException:
 
 
 async def verify(item: dict[str, Any], account_id: str | None) -> None:
-    """Refuse a call of ``item`` whose Server Terms ``account_id`` has not accepted."""
-    terms = item.get("server_terms")
-    if not terms:
+    """Refuse a call of ``item`` whose Server Terms ``account_id`` has not
+    accepted, or that needs a link the account has not made."""
+    if not item.get("server_terms") and not item.get("requires_link"):
         return
-    key = (account_id or "", str(terms))
+    key = (account_id or "", str(item.get("slug") or item.get("id")))
     if account_id and _accepted.get(key, 0) > time.monotonic():
         return
     try:
@@ -71,7 +79,7 @@ async def verify(item: dict[str, Any], account_id: str | None) -> None:
             detail = response.json().get("detail")
         except Exception:  # noqa: BLE001 - an unreadable refusal is still a refusal
             detail = None
-        if isinstance(detail, dict) and detail.get("code") == SERVER_TERMS_REQUIRED:
+        if isinstance(detail, dict) and detail.get("code") in REFUSALS:
             raise HTTPException(status_code=403, detail=detail)
     logger.warning("server terms check: Market answered %s", response.status_code)
     raise _unavailable()

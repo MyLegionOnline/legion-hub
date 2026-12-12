@@ -715,6 +715,9 @@ class GitMergeIn(BaseModel):
     name: str
     message: Optional[str] = None
     target: Optional[str] = None
+    # internal design notes E6 — merge into the working
+    # branch without the checks on the merge result (recorded as an event).
+    force: bool = False
 
 
 class GitOpOut(BaseModel):
@@ -724,6 +727,9 @@ class GitOpOut(BaseModel):
     stderr: str = ""
     sha: Optional[str] = None
     branch: Optional[str] = None
+    # E6: the checks on the merge result — {status, scope, failed?, …}.
+    checks_failed: bool = False
+    merge_checks: Optional[dict[str, Any]] = None
 
 
 class RestoreFileEntry(BaseModel):
@@ -947,12 +953,20 @@ async def workspace_git_merge_branch(
             status_code=422,
             detail=f"main merges only through a promotion gate",
         )
+    from app.core.merge_checks import merge_with_checks
     from app.core.room_git_flow import keep_live_head
 
+    # E6: a hand merge into the working branch passes the room's quick checks
+    # on the merge result first (``force`` skips them, recorded as an event).
     async with keep_live_head(room_id, db, merged_branch=body.name):
-        result = await wsd.merge_workspace_branch(
-            str(room_id), body.name, message=body.message, target=target
+        result = await merge_with_checks(
+            room_id, db, branch=body.name, target=target, message=body.message,
+            strategy="theirs", scope="quick", force=body.force,
+            working_branch=cfg.working_branch, ci_provider=cfg.ci_provider,
         )
+    if result.get("checks_failed"):
+        await db.commit()
+        return result
     if result.get("conflict"):
         await emit_event(
             room_id=room_id,
@@ -961,6 +975,11 @@ async def workspace_git_merge_branch(
             db=db,
             metadata={"branch": body.name, "target": target},
         )
+    if result.get("ok"):
+        # internal design notes E2 — a hand merge may close divergences.
+        from app.core.branch_reconcile import reconcile_after_git_change
+
+        await reconcile_after_git_change(room_id, db)
     return result
 
 

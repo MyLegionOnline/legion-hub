@@ -129,6 +129,8 @@ class BranchNodeOut(BaseModel):
     # against its moved base; the "Divergence review" button is offered.
     diverged: bool = False
     divergence_state: Optional[str] = None  # detected | reviewing | reviewed | resolved
+    # internal design notes E6 — conflict | checks_failed.
+    divergence_kind: Optional[str] = None
     # A resolved divergence retired this branch (folded in / superseded / discarded).
     # The tree hides it the same way it hides a merged branch.
     retired: bool = False
@@ -136,6 +138,9 @@ class BranchNodeOut(BaseModel):
     # False for the release/working branch, for a branch a live session is
     # committing onto, and for a task branch whose agent is running right now.
     can_delete: bool = False
+    # internal design notes E1 — the recorded base does not
+    # resolve in git (ahead/behind/merged unknown); the panel says "base deleted".
+    base_missing: bool = False
     children: list["BranchNodeOut"] = []
 
 
@@ -306,9 +311,21 @@ async def build_git_state(room_id: UUID, db: AsyncSession) -> GitStateOut:
         if b["name"].startswith((SESSION_BRANCH_PREFIX, PIPELINE_BRANCH_PREFIX))
         and b["name"] not in bases
     ]
-    if orphan_session_branches:
-        for name in orphan_session_branches:
-            bases[name] = cfg.working_branch
+    for name in orphan_session_branches:
+        bases[name] = cfg.working_branch
+    # internal design notes E1 — a base that is gone (the goal
+    # branch was deleted, goal.branch_name still names it) is no base: measure
+    # the branch against working_branch, where its work went or goes next.
+    existing_names = {b["name"] for b in wsd_branches}
+    rebased = [
+        name for name, base in bases.items()
+        if existing_names
+        and base not in existing_names
+        and base not in (cfg.working_branch, cfg.release_branch)
+    ]
+    for name in rebased:
+        bases[name] = cfg.working_branch
+    if orphan_session_branches or rebased:
         wsd_branches = await wsd.list_workspace_branches(str(room_id), bases)
     branch_info: dict[str, dict] = {b["name"]: b for b in wsd_branches}
 
@@ -360,6 +377,7 @@ async def build_git_state(room_id: UUID, db: AsyncSession) -> GitStateOut:
         ahead = info.get("ahead")
         behind_val = info.get("behind")
         base = info.get("base") or bases.get(name)
+        base_missing = bool(info.get("base_missing"))
 
         entity: Optional[GitEntityOut] = None
         ci_st: Optional[str] = None
@@ -368,6 +386,7 @@ async def build_git_state(room_id: UUID, db: AsyncSession) -> GitStateOut:
         diverged = False
         retired = False
         divergence_state: Optional[str] = None
+        divergence_kind: Optional[str] = None
         # Anything but the two protected branches may be discarded by hand; the
         # per-kind blocks below take that back while work on it is live.
         can_delete = kind not in ("main", "dev")
@@ -381,7 +400,12 @@ async def build_git_state(room_id: UUID, db: AsyncSession) -> GitStateOut:
             action = _task_action(t, merged)
             ds = getattr(t, "divergence_state", None)
             divergence_state = ds if isinstance(ds, str) else None
-            if divergence_state in ("detected", "reviewing", "reviewed"):
+            dk = getattr(t, "divergence_kind", None)
+            divergence_kind = dk if isinstance(dk, str) else None
+            # internal design notes E2 — git has the last word: a
+            # branch already in its base is not diverged, whatever the DB still says
+            # (the reconciliation closes the record on its next pass).
+            if divergence_state in ("detected", "reviewing", "reviewed") and merged is not True:
                 diverged = True
             if divergence_state == "resolved":
                 retired = True
@@ -392,6 +416,14 @@ async def build_git_state(room_id: UUID, db: AsyncSession) -> GitStateOut:
             g = goal_by_branch[name]
             state_str = g.status.value if hasattr(g.status, "value") else str(g.status)
             entity = GitEntityOut(type="goal", id=str(g.id), title=g.title or "", state=state_str)
+            # internal design notes E3 — goal → working branch
+            # conflict: the same review button as a task branch.
+            gds = getattr(g, "divergence_state", None)
+            divergence_state = gds if isinstance(gds, str) else None
+            gdk = getattr(g, "divergence_kind", None)
+            divergence_kind = gdk if isinstance(gdk, str) else None
+            if divergence_state in ("detected", "reviewing", "reviewed") and merged is not True:
+                diverged = True
             if g.review_state == "waiting_review":
                 action = "merge"  # goal → dev via review/resolve endpoint (also in gates[])
             elif (
@@ -436,8 +468,10 @@ async def build_git_state(room_id: UUID, db: AsyncSession) -> GitStateOut:
             action=action,
             diverged=diverged,
             divergence_state=divergence_state,
+            divergence_kind=divergence_kind if diverged else None,
             retired=retired,
             can_delete=can_delete,
+            base_missing=base_missing,
         )
 
     # Collect all branch names: wsd result + virtual main/dev even if no wsd
@@ -1474,6 +1508,11 @@ async def get_git_state(
     request. workspaced unavailable → 200 with ``branches: []``, never 502.
     """
     await _verify_membership(room_id, current_user, db)
+    # internal design notes E2 (R2) — the fallback reconciliation:
+    # throttled per room, light (marks tasks only, goal completion in background).
+    from app.core.branch_reconcile import reconcile_from_state
+
+    await reconcile_from_state(room_id, db)
     return await build_git_state(room_id, db)
 
 
@@ -1565,6 +1604,8 @@ class GitDeleteBranchResponse(BaseModel):
     deleted: bool = False
     backup_ref: Optional[str] = None
     detail: Optional[str] = None
+    # E1 (R1): task branches that went with a deleted goal branch.
+    cascade_deleted: list[str] = []
 
 
 @router.delete("/rooms/{room_id}/git/branch", response_model=GitDeleteBranchResponse)
@@ -1636,10 +1677,30 @@ async def delete_git_branch(
 
         await remove_task_tree(room_id, task, db)
 
+    goal: Optional[RoomGoal] = (await db.execute(
+        select(RoomGoal).where(RoomGoal.room_id == room_id, RoomGoal.branch_name == branch)
+    )).scalars().first()
+
+    # internal design notes E1 (R1) — a goal branch takes along
+    # the branches of its tasks whose work is already in it (workspaced checks
+    # ancestry under the same lock); the rest stay and fall back to working_branch.
+    # The helper is shared with the goal divergence ``delete_branch`` (E3).
+    cascade_deleted: list[str] = []
+    cascade_backups: dict[str, str] = {}
     try:
-        res = await wsd.git_discard_branch_workspace(
-            str(room_id), branch, working_branch=cfg.working_branch
-        )
+        if goal is not None:
+            from app.core.goal_divergence import discard_goal_branch
+
+            res = await discard_goal_branch(
+                room_id, goal, db, working_branch=cfg.working_branch,
+                live_branches={session_branch_name(s.id) for s in live_sessions},
+            )
+            cascade_deleted = list(res.get("cascade_deleted") or [])
+            cascade_backups = dict(res.get("cascade_backups") or {})
+        else:
+            res = await wsd.git_discard_branch_workspace(
+                str(room_id), branch, working_branch=cfg.working_branch
+            )
     except Exception as exc:  # noqa: BLE001
         logger.warning("delete_git_branch: workspaced failed for %s: %s", branch, exc)
         raise HTTPException(status_code=502, detail=f"workspaced unavailable: {exc}") from None
@@ -1656,20 +1717,16 @@ async def delete_git_branch(
     deleted = bool(res.get("deleted"))
 
     # ── Detach the entities that pointed at the branch ────────────────────
-    goal: Optional[RoomGoal] = (await db.execute(
-        select(RoomGoal).where(RoomGoal.room_id == room_id, RoomGoal.branch_name == branch)
-    )).scalars().first()
-
     if task is not None:
         if _task_state_enum(task) not in _TERMINAL_TASK_STATES:
             task.state = TaskState.CANCELLED
         task.divergence_state = "resolved"
         db.add(task)
 
-    if goal is not None and goal.review_state in ("testing", "waiting_review"):
-        # The Stage 5 gate card would otherwise offer "Merge into dev" on a branch
-        # that is gone. Rejecting it leaves the goal ACTIVE, as a reject does.
-        goal.review_state = "rejected"
+    # The goal branch's cascade tasks, the gate and goal.branch_name were
+    # detached by discard_goal_branch; a goal review still open is closed here.
+    if goal is not None and getattr(goal, "divergence_state", None) in ("detected", "reviewing", "reviewed"):
+        goal.divergence_state = "resolved"
         db.add(goal)
 
     await db.flush()
@@ -1681,6 +1738,10 @@ async def delete_git_branch(
             f"Branch '{branch}' deleted by the user"
             + (f" (backup: {backup_ref})" if backup_ref else "")
             + ("; task cancelled" if task is not None else "")
+            + (
+                f"; with its merged task branches: {', '.join(cascade_deleted)}"
+                if cascade_deleted else ""
+            )
             + ("; goal gate closed" if goal is not None and goal.review_state == "rejected" else "")
             + "."
         ),
@@ -1692,13 +1753,179 @@ async def delete_git_branch(
             "deleted_by": str(current_user.id),
             "task_id": str(task.id) if task is not None else None,
             "goal_id": str(goal.id) if goal is not None else None,
+            "cascade_deleted": cascade_deleted,
+            "cascade_backup_refs": cascade_backups,
         },
     )
     await db.commit()
+
+    # internal design notes E2 — the deletion may close other
+    # divergences (a branch gone, a base moved).
+    from app.core.branch_reconcile import reconcile_after_git_change
+
+    await reconcile_after_git_change(room_id, db)
 
     return GitDeleteBranchResponse(
         ok=True,
         deleted=deleted,
         backup_ref=backup_ref,
         detail=None if deleted else res.get("stderr"),
+        cascade_deleted=cascade_deleted,
     )
+
+
+# ── POST /rooms/{room_id}/git/cleanup ────────────────────────────────────────
+
+class GitCleanupBody(BaseModel):
+    dry_run: bool = True
+    # Apply only these candidates; omitted → every candidate of the dry run.
+    names: Optional[list[str]] = None
+
+
+class GitCleanupBranchOut(BaseModel):
+    name: str
+    kind: str
+    base: Optional[str] = None
+    merged_into: Optional[str] = None
+    title: str = ""
+    entity_type: Optional[str] = None
+    entity_id: Optional[str] = None
+    reason: Optional[str] = None
+
+
+class GitCleanupKeptOut(BaseModel):
+    name: str
+    reason: str = ""
+
+
+class GitCleanupResponse(BaseModel):
+    ok: bool
+    dry_run: bool
+    working_branch: Optional[str] = None
+    candidates: list[GitCleanupBranchOut] = []
+    skipped: list[GitCleanupBranchOut] = []
+    deleted: list[str] = []
+    kept: list[GitCleanupKeptOut] = []
+    backup_refs: dict[str, str] = {}
+    error: Optional[str] = None
+
+
+@router.post("/rooms/{room_id}/git/cleanup", response_model=GitCleanupResponse)
+async def git_cleanup_merged(
+    room_id: UUID,
+    body: GitCleanupBody,
+    db: AsyncSession = Depends(get_session),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """internal design notes E4 — "Clean up merged".
+
+    ``dry_run`` (default) lists the local branches whose work is already in
+    their base or in the working branch: ``candidates`` may go, ``skipped``
+    stay (live session, unfinished task, active goal, running pipeline, task
+    tree, open review — ``reason`` says which). Applying deletes the
+    candidates (or ``names`` of them), each checked again under the room's git
+    lock and tag-backed under ``refs/legion/trash/``; the remote is never
+    touched. 409 — the working tree is busy.
+    """
+    from app.core import branch_cleanup
+
+    await _verify_membership(room_id, current_user, db)
+    room = await db.get(Room, room_id)
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    if body.dry_run:
+        plan = await branch_cleanup.plan_cleanup(room_id, db)
+        return GitCleanupResponse(dry_run=True, **plan)
+    try:
+        res = await branch_cleanup.apply_cleanup(
+            room_id, db, names=body.names, actor_user_id=current_user.id, via="panel",
+        )
+    except branch_cleanup.BranchActionError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+    return GitCleanupResponse(
+        ok=res.get("ok", False),
+        dry_run=False,
+        working_branch=res.get("working_branch"),
+        candidates=[],
+        skipped=res.get("skipped") or [],
+        deleted=res.get("deleted") or [],
+        kept=res.get("kept") or [],
+        backup_refs=res.get("backup_refs") or {},
+        error=res.get("error"),
+    )
+
+
+# ── POST /rooms/{room_id}/git/repair ─────────────────────────────────────────
+
+class GitRepairFixOut(BaseModel):
+    what: str
+    subject: str
+    id: Optional[str] = None
+    title: str = ""
+    name: Optional[str] = None
+    detail: str = ""
+    rebased: list[str] = []
+
+
+class GitRepairReviewOut(BaseModel):
+    name: str
+    kind: str
+    base: Optional[str] = None
+    title: str = ""
+    entity_type: Optional[str] = None
+    entity_id: Optional[str] = None
+    divergence_kind: Optional[str] = None
+    reason: str = ""
+
+
+class GitRepairCleanupOut(BaseModel):
+    candidates: list[GitCleanupBranchOut] = []
+    skipped: list[GitCleanupBranchOut] = []
+
+
+class GitRepairBody(BaseModel):
+    # E8: the report only — nothing written, no chat card.
+    dry_run: bool = False
+
+
+class GitRepairResponse(BaseModel):
+    ok: bool
+    dry_run: bool = False
+    working_branch: Optional[str] = None
+    fixed: list[GitRepairFixOut] = []
+    cleanup: GitRepairCleanupOut = GitRepairCleanupOut()
+    needs_review: list[GitRepairReviewOut] = []
+    warnings: list[str] = []
+    summary: str = ""
+    error: Optional[str] = None
+
+
+@router.post("/rooms/{room_id}/git/repair", response_model=GitRepairResponse)
+async def git_repair_branches(
+    room_id: UUID,
+    body: Optional[GitRepairBody] = None,
+    db: AsyncSession = Depends(get_session),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """internal design notes E7 — "Repair branches".
+
+    For a room tangled before the branch hygiene fixes: clears goal branch
+    records that point at deleted branches (E1), reconciles every open
+    divergence with git (E2), and runs the cleanup dry run (E4). Nothing is
+    deleted from git. The result is posted as one ``BRANCHES_REPAIRED`` card
+    in the chat: what was fixed, which merged branches may be deleted, which
+    branches need a review. ``ok=false`` — workspaced unreachable, nothing changed.
+    ``{"dry_run": true}`` — the same report, nothing written, no card (E8).
+    """
+    from app.core.branch_repair import repair_branches
+
+    await _verify_membership(room_id, current_user, db)
+    room = await db.get(Room, room_id)
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    res = await repair_branches(
+        room_id, db, actor_user_id=current_user.id, via="panel",
+        dry_run=bool(body and body.dry_run),
+    )
+    return GitRepairResponse(**res)

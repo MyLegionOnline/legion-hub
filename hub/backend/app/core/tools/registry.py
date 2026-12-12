@@ -276,6 +276,10 @@ DIALOGUE_ONLY_TOOLS = frozenset({
     "merge_draft",
     "pipeline_list", "pipeline_get", "pipeline_validate", "pipeline_propose", "pipeline_run",
     "pipeline_triggers", "pipeline_trigger_propose",
+    # internal design notes E4: branch cleanup and merge.
+    "git_branches_status", "git_cleanup_merged", "git_merge_branch",
+    # E7: branch repair.
+    "git_repair_branches",
 })
 
 

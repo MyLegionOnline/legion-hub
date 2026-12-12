@@ -17,8 +17,12 @@ from app.core.pipelines.render import (
 )
 from app.core.pipelines.spec import (
     DEFAULT_SETTINGS,
+    MAX_WHEN_CHARS,
+    WhenExpr,
+    eval_when,
     group_sink,
     parse_ref,
+    parse_when,
     validate_spec,
 )
 
@@ -358,3 +362,237 @@ class TestRender:
         with pytest.raises(InputsTooLarge) as exc:
             render_prompt("{{input.brief}}", ctx, token_limit=1_000)
         assert exc.value.limit == 1_000 and exc.value.tokens > 1_000
+
+
+# ---------------------------------------------------------------------------
+# Conditions (internal design notes E0)
+# ---------------------------------------------------------------------------
+
+
+def server_check_spec() -> dict:
+    """The motivating example: check → notify when ok / repair when not."""
+    return {
+        "input_schema": {"type": "object",
+                         "properties": {"host": {"type": "string"},
+                                        "mode": {"type": "string", "enum": ["quick", "full"]}}},
+        "roles": {"ops": {}},
+        "nodes": [
+            {"key": "check", "type": "agent", "role": "ops", "prompt": "Check {{input.host}}",
+             "output_schema": {"type": "object", "required": ["ok", "problems"],
+                               "properties": {"ok": {"type": "boolean"},
+                                              "status": {"type": "string",
+                                                         "enum": ["up", "degraded", "down"]},
+                                              "latency_ms": {"type": "integer"},
+                                              "problems": {"type": "array",
+                                                           "items": {"type": "string"}}}}},
+            {"key": "notify", "type": "agent", "role": "ops", "depends_on": ["check"],
+             "when": "nodes.check.output.ok", "prompt": "Send a Telegram note: all good."},
+            {"key": "repair", "type": "agent", "role": "ops", "depends_on": ["check"],
+             "when": "not nodes.check.output.ok",
+             "prompt": "Fix: {{nodes.check.output.problems}}"},
+        ],
+    }
+
+
+def with_when(when, node="notify") -> dict:
+    spec = server_check_spec()
+    for n in spec["nodes"]:
+        if n["key"] == node:
+            n["when"] = when
+    return spec
+
+
+class TestParseWhen:
+    @pytest.mark.parametrize("text,negate,kind,op,literal", [
+        ("nodes.check.output.ok", False, "node", None, None),
+        ("not nodes.check.output.ok", True, "node", None, None),
+        ("not not nodes.check.output.ok", False, "node", None, None),
+        ("nodes.check.output.status == \"down\"", False, "node", "==", "down"),
+        ("nodes.check.output.status!=\"up\"", False, "node", "!=", "up"),
+        ("nodes.check.output.latency_ms == 0", False, "node", "==", 0),
+        ("nodes.check.output.ok == false", False, "node", "==", False),
+        ("nodes.check.output.status == null", False, "node", "==", None),
+        ("count(nodes.article) == 0", False, "count", "==", 0),
+        ("count( nodes.article )", False, "count", None, None),
+        ("input.mode == \"full\"", False, "input", "==", "full"),
+        ("item.ok", False, "item", None, None),
+        ("item_index != 0", False, "item_index", "!=", 0),
+        ("nodes.article[*].output.slug", False, "projection", None, None),
+        ("  not   nodes.check.output.ok  ", True, "node", None, None),
+    ])
+    def test_parses(self, text, negate, kind, op, literal):
+        expr = parse_when(text)
+        assert isinstance(expr, WhenExpr), expr
+        assert (expr.negate, expr.ref.kind, expr.op) == (negate, kind, op)
+        assert expr.literal == literal and type(expr.literal) is type(literal)
+
+    @pytest.mark.parametrize("text,fragment", [
+        ("", "non-empty"),
+        (None, "non-empty"),
+        (42, "non-empty"),
+        ("{{nodes.check.output.ok}}", "without {{ }}"),
+        ("nodes.a.output.x and nodes.b.output.y", "and / or"),
+        ("nodes.a.output.x or nodes.b.output.y", "and / or"),
+        ("nodes.a.output.n > 3", "cannot read"),
+        ("nodes.a.output.s == down", "not a JSON value"),
+        ("nodes.a.output.s == 'down'", "not a JSON value"),
+        ("nodes.a.output.s == [1]", "single value"),
+        ("nodes.a.output.n == NaN", "finite"),
+        ("nodes.a.output.n ==", "not a JSON value"),
+        ("nodes.a.result", "expected nodes.a.output"),
+        ("not", "unknown reference"),
+        ("(nodes.a.output.x)", "cannot read"),
+    ])
+    def test_rejected(self, text, fragment):
+        problem = parse_when(text)
+        assert isinstance(problem, str) and fragment in problem, problem
+
+
+class TestEvalWhen:
+    @staticmethod
+    def run(text, value):
+        expr = parse_when(text)
+        assert isinstance(expr, WhenExpr), expr
+        return eval_when(expr, lambda ref: value)
+
+    @pytest.mark.parametrize("value,expected", [
+        (True, True), (False, False), (None, False), (0, False), (0.0, False), (1, True),
+        ("", False), ("x", True), ([], False), ([0], True), ({}, False), ({"a": 1}, True),
+    ])
+    def test_truthiness(self, value, expected):
+        assert self.run("nodes.a.output.x", value) is expected
+        assert self.run("not nodes.a.output.x", value) is (not expected)
+
+    def test_equality(self):
+        assert self.run('nodes.a.output.s == "down"', "down")
+        assert not self.run('nodes.a.output.s == "down"', "up")
+        assert self.run('nodes.a.output.s != "down"', "up")
+        assert self.run("nodes.a.output.n == 2", 2.0)
+        assert self.run("nodes.a.output.s == null", None)
+        assert self.run('not nodes.a.output.s == "down"', "up")
+
+    def test_booleans_equal_only_booleans(self):
+        assert not self.run("nodes.a.output.x == 1", True)
+        assert not self.run("nodes.a.output.x == true", 1)
+        assert not self.run("nodes.a.output.x == 0", False)
+        assert self.run("nodes.a.output.x != 1", True)
+        assert self.run("nodes.a.output.x == true", True)
+
+    def test_count(self):
+        assert self.run("count(nodes.g) == 0", 0)
+        assert not self.run("count(nodes.g)", 0)
+
+    def test_resolver_gets_the_ref(self):
+        seen = []
+        expr = parse_when("nodes.check.output.ok")
+        eval_when(expr, lambda ref: seen.append((ref.kind, ref.key, ref.path)))
+        assert seen == [("node", "check", ("ok",))]
+
+
+class TestWhenValidator:
+    def test_example_is_valid_and_keeps_when(self):
+        result = validate_spec(server_check_spec())
+        assert result.errors == [], result.errors
+        nodes = {n["key"]: n for n in result.spec["nodes"]}
+        assert nodes["repair"]["when"] == "not nodes.check.output.ok"
+        assert "when" not in nodes["check"]
+
+    def test_condition_adds_the_dependency(self):
+        spec = server_check_spec()
+        del spec["nodes"][1]["depends_on"]
+        result = validate_spec(spec)
+        assert result.errors == []
+        assert result.spec["nodes"][1]["depends_on"] == ["check"]
+
+    def test_condition_dependency_inside_a_group(self):
+        spec = journal_spec()
+        group = spec["nodes"][1]
+        group["output"] = "illustrate"
+        group["nodes"].append({"key": "fixup", "type": "agent", "role": "writer",
+                               "when": 'nodes.write.output.title == ""',
+                               "prompt": "Give {{item}} a title"})
+        result = validate_spec(spec)
+        assert result.errors == [], result.errors
+        fixup = result.spec["nodes"][1]["nodes"][2]
+        assert fixup["depends_on"] == ["write"]
+
+    def test_condition_on_the_whole_group(self):
+        spec = journal_spec()
+        spec["nodes"][2]["when"] = "count(nodes.article) != 0"
+        assert errors_of(spec) == []
+
+    def test_condition_dependency_cycle_is_reported(self):
+        spec = server_check_spec()
+        spec["nodes"][0]["when"] = "nodes.notify.output"
+        assert any("dependency cycle" in e for e in errors_of(spec))
+
+    @pytest.mark.parametrize("when", [None, "", "   "])
+    def test_empty_condition_means_none(self, when):
+        result = validate_spec(with_when(when))
+        assert result.errors == []
+        assert "when" not in result.spec["nodes"][1]
+
+    def test_parse_error_is_reported_on_the_field(self):
+        errors = errors_of(with_when("nodes.check.output.ok and nodes.check.output.status"))
+        assert errors and errors[0].startswith("nodes[1].when:")
+
+    def test_too_long(self):
+        long_when = "nodes.check.output." + "x" * MAX_WHEN_CHARS
+        assert any("too long" in e for e in errors_of(with_when(long_when)))
+
+    def test_unknown_field(self):
+        errors = errors_of(with_when("nodes.check.output.okay"))
+        assert any("nodes[1].when" in e and "unknown reference" in e for e in errors)
+
+    def test_unknown_node(self):
+        assert any("unknown reference" in e for e in errors_of(with_when("nodes.ghost.output.ok")))
+
+    def test_node_must_be_upstream_of_a_group_child(self):
+        spec = journal_spec()
+        spec["nodes"][1]["nodes"][0]["when"] = "nodes.approve"
+        errors = errors_of(spec)
+        assert any("nodes[1].nodes[0].when" in e for e in errors), errors
+
+    def test_item_outside_a_group(self):
+        assert any("only available inside a group" in e for e in errors_of(with_when("item.ok")))
+
+    def test_approval_has_no_output(self):
+        spec = journal_spec()
+        spec["nodes"][3]["when"] = "nodes.approve.output.ok"
+        assert any("not an agent node" in e for e in errors_of(spec))
+
+    def test_boolean_compared_with_text_is_an_error(self):
+        errors = errors_of(with_when('nodes.check.output.ok == "true"'))
+        assert any("without quotes" in e for e in errors), errors
+
+    def test_other_type_mismatch_is_a_warning(self):
+        result = validate_spec(with_when('nodes.check.output.latency_ms == "fast"'))
+        assert result.errors == []
+        assert any("never equals" in w for w in result.warnings)
+
+    def test_value_outside_enum_is_a_warning(self):
+        result = validate_spec(with_when('nodes.check.output.status == "dead"'))
+        assert result.errors == []
+        assert any("not one of the values" in w for w in result.warnings)
+        assert not validate_spec(with_when('input.mode == "full"')).warnings
+
+    def test_matching_types_have_no_warning(self):
+        for when in ('nodes.check.output.status == "down"', "nodes.check.output.latency_ms != 0",
+                     "nodes.check.output.ok == false", "nodes.check.output.status == null",
+                     "count(nodes.check) == 0"):
+            result = validate_spec(with_when(when))
+            if when.startswith("count"):
+                assert any("is not a group" in e for e in result.errors)
+                continue
+            assert result.errors == [] and not [w for w in result.warnings if "when" in w], when
+
+    def test_prompt_quoting_a_conditional_node_warns(self):
+        spec = server_check_spec()
+        spec["nodes"][2]["output_schema"] = {"type": "object"}
+        spec["nodes"].append({"key": "summary", "type": "agent", "role": "ops",
+                              "depends_on": ["notify", "repair"], "join": "any_success",
+                              "prompt": "Sum up {{nodes.repair.output}} {{nodes.repair.output}}"})
+        result = validate_spec(spec)
+        assert result.errors == []
+        hits = [w for w in result.warnings if "may be null" in w]
+        assert hits == ["nodes[3].prompt: nodes.repair has a when condition; its output may be null"]

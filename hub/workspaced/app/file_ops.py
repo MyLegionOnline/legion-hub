@@ -491,6 +491,7 @@ def write_file(
     commit_message: Optional[str] = None,
     commit_only_path: bool = False,
     tree: Optional[str] = None,
+    protected_branches: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Write content to the workspace volume. Returns {path, size, commit_sha}.
 
@@ -512,6 +513,7 @@ def write_file(
             room_id, commit_message,
             only_path=result["path"].lstrip("/") if commit_only_path else None,
             tree=tree,
+            protected_branches=protected_branches,
         )
         result["commit_sha"] = sha
 

@@ -1017,7 +1017,7 @@ function App() {
         </div>
         {/* Tab bar */}
         <div
-          className="flex-shrink-0 flex border-b overflow-x-auto"
+          className="flex-shrink-0 flex flex-wrap md:flex-nowrap border-b md:overflow-x-auto"
           style={{ borderColor: 'var(--border)', background: 'var(--bg-panel)', scrollbarWidth: 'none' }}
         >
           {[{ id: 'chat', label: 'Chat' }, { id: 'sessions', label: 'Sessions' }, { id: 'board', label: 'Board' }, { id: 'workspace', label: 'Workspace' }, { id: 'browser', label: 'Browser' }, { id: 'pipelines', label: pt('tab') }, { id: 'secrets', label: 'Secrets and variables' }].map(t => (

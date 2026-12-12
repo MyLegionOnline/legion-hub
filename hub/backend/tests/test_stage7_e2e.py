@@ -134,7 +134,7 @@ class TestScenarioA:
 
         written: list[tuple[str, str]] = []
 
-        async def _fake_write(rid, path, content, commit_message=None):
+        async def _fake_write(rid, path, content, commit_message=None, **_kwargs):
             written.append((path, content))
 
         diff_out = (
@@ -196,7 +196,7 @@ class TestScenarioA:
         content = "x = 1\nx = 1\nx = 1\n"
         written: list[str] = []
 
-        async def _fake_write(rid, path, c, commit_message=None):
+        async def _fake_write(rid, path, c, commit_message=None, **_kwargs):
             written.append(c)
 
         with (

@@ -1365,6 +1365,7 @@ function SecretsTab({ token }) {
     ['git_access_token', 'Git access token'],
     ['git_webhook_secret', 'Git webhook secret'],
     ['mcp_header', 'MCP bearer token'],
+    ['mcp_env', 'MCP environment variable'],
   ];
 
   return (

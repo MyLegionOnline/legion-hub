@@ -125,7 +125,7 @@ def _invalid(code: str, *, details: dict[str, Any] | None = None) -> PersonalMcp
         "mcp_servers_required": ("An mcpServers object or a single MCP command is required.", "Paste the configuration from the MCP documentation."),
         "too_many_servers": ("Too many MCP servers in one import.", "Import no more than 20 servers at a time."),
         "server_name_invalid": ("The MCP server name cannot be used.", "Use a name made of a-z0-9, hyphen or underscore."),
-        "unsupported_config_key": ("The configuration has an unsupported field.", "Keep only command, args and env."),
+        "unsupported_config_key": ("The configuration has an unsupported field.", "Keep only command, args and env; keys and tokens go in env as empty values."),
         "unsupported_command": ("This command is not supported by the managed runtime.", "Use npx or npm exec, or the advanced Docker path."),
         "unsupported_runtime_profile": ("The runtime profile is not supported.", "Use the node_npx_v1 profile."),
         "interactive_npx_not_allowed": ("Interactive launch of an npm package is forbidden.", "Add the -y or --yes flag."),
@@ -134,7 +134,7 @@ def _invalid(code: str, *, details: dict[str, Any] | None = None) -> PersonalMcp
         "package_source_not_allowed": ("The npm package source is forbidden.", "Use a package name, not a URL, git or a local path."),
         "unsupported_npm_subcommand": ("This npm subcommand is not supported.", "Use only npm exec with a single package."),
         "shell_syntax_not_allowed": ("Shell syntax in the arguments is forbidden.", "Pass a literal argv without separators and substitutions."),
-        "secret_value_not_allowed": ("A secret value must not be passed in the configuration.", "Choose a Legion Secret by reference after the preview."),
+        "secret_value_not_allowed": ("A secret value must not be passed in the configuration.", "Leave the env value empty (\"API_KEY\": \"\") and choose a Legion Secret for it after the preview."),
         "env_name_invalid": ("The environment variable name is invalid.", "Use a name of the form ^[A-Z_][A-Z0-9_]*$."),
     }
     message, remedy = messages.get(code, messages["invalid_payload"])

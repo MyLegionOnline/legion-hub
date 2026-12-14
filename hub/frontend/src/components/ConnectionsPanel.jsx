@@ -462,6 +462,44 @@ function MarketMcpTab({ token, onInstalled }) {
   return <div className="space-y-4"><div className="relative"><Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-muted)' }} /><input value={query} onChange={event => setQuery(event.target.value)} className="input w-full pl-9" placeholder="Find an MCP by name, topic or description…" /></div><div className="flex flex-wrap items-center gap-1.5"><button onClick={() => { setFreeOnly(value => !value); setPage(1); }} aria-pressed={freeOnly} className="text-[11px] px-2 py-1 rounded-full" style={{ color: freeOnly ? 'var(--accent-light)' : 'var(--text-secondary)', background: freeOnly ? 'var(--accent-dim)' : 'var(--bg-hover)', border: '1px solid var(--border)' }}>Free</button>{categories.filter(row => !row.empty || selectedCategories.includes(row.slug)).map(row => { const active = selectedCategories.includes(row.slug); return <button key={row.slug} onClick={() => toggleCategory(row.slug)} aria-pressed={active} className="text-[11px] px-2 py-1 rounded-full" style={{ color: active ? 'var(--accent-light)' : 'var(--text-secondary)', background: active ? 'var(--accent-dim)' : 'var(--bg-hover)', border: '1px solid var(--border)' }}>{row.emoji} {row.label_en || row.label_ru} <span style={{ color: 'var(--text-muted)' }}>{row.count}</span></button>; })}{selectedCategories.length > 0 && <button onClick={() => { setSelectedCategories([]); setPage(1); }} className="text-[11px] px-2 py-1" style={{ color: 'var(--text-muted)' }}>Reset</button>}</div><ErrorMessage>{error}</ErrorMessage>{loading ? <div className="flex justify-center py-10"><Loader size={20} className="animate-spin" style={{ color: 'var(--accent)' }} /></div> : !catalog.items.length ? <p className="text-sm text-center py-8" style={{ color: 'var(--text-secondary)' }}>Nothing found.</p> : <div className="grid sm:grid-cols-2 gap-3">{catalog.items.map(item => <MarketMcpCard key={item.id} item={item} onAdd={add} installing={installing} categoryLabel={categoryLabels[item.category]} />)}</div>}{pages > 1 && <div className="flex items-center justify-between"><button disabled={page <= 1} onClick={() => setPage(value => value - 1)} className="btn-ghost text-xs">Back</button><span className="text-xs" style={{ color: 'var(--text-muted)' }}>{page} / {pages}</span><button disabled={page >= pages} onClick={() => setPage(value => value + 1)} className="btn-ghost text-xs">Next</button></div>}</div>;
 }
 
+const NEW_SECRET = '__new__';
+
+// One env name of a managed MCP: pick an existing `mcp_env` Secret or save a
+// new one right here. The value goes straight to the Secrets API and is
+// cleared from the form; only the Secret id is kept for the binding.
+function EnvSecretBinding({ token, envName, labelHint, options, value, onChange, onSecretCreated }) {
+  const [creating, setCreating] = useState(false);
+  const [secretValue, setSecretValue] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const save = async () => {
+    if (!secretValue.trim()) { setError('Enter the value.'); return; }
+    setSaving(true); setError('');
+    try {
+      const response = await api('/api/v1/secrets', token, { method: 'POST', body: JSON.stringify({ kind: 'mcp_env', label: `${labelHint} — ${envName}`, value: secretValue }) });
+      if (!response.ok) throw new Error(await readApiError(response, 'Could not save the Secret.'));
+      const secret = await response.json();
+      onSecretCreated(secret);
+      onChange(secret.id);
+      setCreating(false);
+    } catch (errorValue) {
+      setError(errorValue.message || 'Could not save the Secret.');
+    } finally { setSecretValue(''); setSaving(false); }
+  };
+
+  return <div className="text-xs" data-testid={`personal-mcp-env-${envName}`}>
+    <span className="font-mono" style={{ color: 'var(--text-secondary)' }}>{envName}</span>
+    <select aria-label={`Secret for ${envName}`} value={creating ? NEW_SECRET : value || ''} onChange={event => { const next = event.target.value; setError(''); if (next === NEW_SECRET) { setCreating(true); return; } setCreating(false); onChange(next); }} className="input mt-1 w-full">
+      <option value="">Not bound — the check may ask for a Secret</option>
+      {options.map(secret => <option key={secret.id} value={secret.id}>{secret.label}</option>)}
+      <option value={NEW_SECRET}>+ New Secret…</option>
+    </select>
+    {creating && <div className="flex gap-2 mt-2"><input type="password" autoComplete="new-password" autoFocus value={secretValue} onChange={event => setSecretValue(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); save(); } }} className="input flex-1" placeholder={`Value of ${envName}`} aria-label={`Value of ${envName}`} /><button type="button" disabled={saving} onClick={save} className="btn-primary text-xs flex items-center gap-1">{saving ? <Loader size={12} className="animate-spin" /> : <Key size={12} />}Save</button><button type="button" onClick={() => { setCreating(false); setSecretValue(''); setError(''); }} className="btn-ghost text-xs">Cancel</button></div>}
+    {error && <p className="text-[10px] mt-1" style={{ color: '#f87171' }}>{error}</p>}
+  </div>;
+}
+
 function ManagedImportForm({ token, secretOptions, usage, updateItem, onCreated, onUpdated, onClose }) {
   const initialConfig = updateItem ? JSON.stringify(getManagedConfig(updateItem), null, 2) : '';
   const [configText, setConfigText] = useState(initialConfig);
@@ -469,6 +507,9 @@ function ManagedImportForm({ token, secretOptions, usage, updateItem, onCreated,
   const [selectedIds, setSelectedIds] = useState([]);
   const [displayNames, setDisplayNames] = useState({});
   const [bindings, setBindings] = useState({});
+  const [createdSecrets, setCreatedSecrets] = useState([]);
+  const envSecretOptions = [...secretOptions, ...createdSecrets.filter(secret => !secretOptions.some(option => option.id === secret.id))]
+    .filter(secret => secret.kind === 'mcp_env' && secret.state === 'active');
   const [memoryMb, setMemoryMb] = useState(0);
   const [storageMb, setStorageMb] = useState(0);
   const [previewing, setPreviewing] = useState(false);
@@ -507,7 +548,9 @@ function ManagedImportForm({ token, secretOptions, usage, updateItem, onCreated,
       const supported = (data.candidates || []).filter(candidate => candidate.supported !== false);
       setSelectedIds(updateItem ? supported.slice(0, 1).map(candidate => candidate.candidate_id) : supported.map(candidate => candidate.candidate_id));
       setDisplayNames(Object.fromEntries(supported.map(candidate => [candidate.candidate_id, candidate.display_name || candidate.source_name])));
-      setBindings({});
+      // An update keeps the env Secrets already bound to this MCP.
+      const kept = (updateItem?.secret_bindings || []).filter(binding => binding.state === 'active');
+      setBindings(Object.fromEntries(kept.map(binding => [binding.env_name, String(binding.secret_id)])));
     } catch (errorValue) {
       setError(errorValue instanceof SyntaxError ? 'The configuration is not valid JSON.' : errorValue.message || 'Could not parse the MCP configuration.');
     } finally { setPreviewing(false); }
@@ -524,7 +567,7 @@ function ManagedImportForm({ token, secretOptions, usage, updateItem, onCreated,
         const candidate = selected[0];
         const response = await api(`${PERSONAL_API}/${updateItem.id}/update`, token, {
           method: 'POST',
-          body: JSON.stringify({ contract_version: 'personal-mcp.v1', preview_id: preview.preview_id, candidate_id: candidate.candidate_id, display_name: displayNames[candidate.candidate_id], memory_reservation_mb: memoryMb, storage_reservation_mb: storageMb, secret_bindings: secretBindings }),
+          body: JSON.stringify({ contract_version: 'personal-mcp.v1', preview_id: preview.preview_id, candidate_id: candidate.candidate_id, display_name: displayNames[candidate.candidate_id], memory_reservation_mb: memoryMb, storage_reservation_mb: storageMb, secret_bindings: secretBindings.filter(binding => (candidate.env_names || []).includes(binding.env_name)) }),
         });
         if (!response.ok) throw new Error(await readApiError(response, 'Could not update the MCP revision.'));
         onUpdated(await response.json());
@@ -550,6 +593,15 @@ function ManagedImportForm({ token, secretOptions, usage, updateItem, onCreated,
       <div className="rounded-xl p-3" style={{ background: 'var(--accent-dim)', border: '1px solid rgba(239,68,68,0.2)' }}>
         <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>{updateItem ? 'Update the MCP revision' : 'From a configuration — the recommended way'}</p>
         <p className="text-xs mt-1" style={{ color: 'var(--text-secondary)', lineHeight: 1.5 }}>Paste the <code>mcpServers</code> object from the documentation. Legion will pin the npm package itself and run an isolated stdio runner. No Docker, port or shell command is needed.</p>
+        <details className="mt-2 text-xs" style={{ color: 'var(--text-secondary)', lineHeight: 1.5 }} data-testid="personal-mcp-secrets-help">
+          <summary className="cursor-pointer font-medium" style={{ color: 'var(--text-primary)' }}>The server needs an API key or token?</summary>
+          <ol className="list-decimal pl-4 mt-1 space-y-1">
+            <li>List the variable in <code>env</code> with an empty value: <code>{'"env": { "API_KEY": "" }'}</code> (<code>{'"${API_KEY}"'}</code> works too). Do not paste the real value — such a configuration is rejected.</li>
+            <li>Press <b>Show preview</b>. For each variable choose a Secret of the type <b>MCP environment variable</b> from Settings → Secrets, or pick <b>+ New Secret…</b> and save the value right here.</li>
+            <li>Legion passes the value only to this MCP and only while it runs: it does not end up in the configuration, logs or rooms.</li>
+          </ol>
+          <p className="mt-1">Keys passed as command-line arguments are not supported: use the variable the server documents for them.</p>
+        </details>
       </div>
       <label className="block text-sm"><span className="flex items-center justify-between gap-2">JSON mcpServers <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>up to 20 servers</span></span><textarea required value={configText} onChange={event => { setConfigText(event.target.value); setPreview(null); }} rows={8} className="input mt-1 w-full resize-y font-mono text-xs leading-relaxed" placeholder={'{\n  "mcpServers": {\n    "depwire": {\n      "command": "npx",\n      "args": ["-y", "depwire-cli", "mcp"]\n    }\n  }\n}'} data-testid="personal-mcp-config-input" /></label>
       {preview && <>
@@ -569,7 +621,7 @@ function ManagedImportForm({ token, secretOptions, usage, updateItem, onCreated,
           <PresetSelect label="Memory reservation" value={memoryMb} onChange={setMemoryMb} options={memoryOptions} help="Reserved in full for the duration of the run." />
           <PresetSelect label="Persistent storage" value={storageMb} onChange={setStorageMb} options={storageOptions} help="Data and the package cache are kept after stop." />
         </div>}
-        {selected.length > 0 && envNames.length > 0 && <div className="space-y-2 rounded-xl p-3" style={{ background: 'var(--bg-hover)' }}><div><p className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>Secrets bindings</p><p className="text-[10px] mt-1" style={{ color: 'var(--text-muted)' }}>Values will not end up in the configuration or logs.</p></div>{Array.from(new Set(envNames)).map(envName => <label key={envName} className="block text-xs"><span style={{ color: 'var(--text-secondary)' }}>{envName}</span><select value={bindings[envName] || ''} onChange={event => setBindings(current => ({ ...current, [envName]: event.target.value }))} className="input mt-1 w-full"><option value="">Not bound — the check may ask for a Secret</option>{secretOptions.filter(secret => secret.kind === 'mcp_env' && secret.state === 'active').map(secret => <option key={secret.id} value={secret.id}>{secret.label}</option>)}</select></label>)}{missingBindings.length > 0 && <p className="text-[10px]" style={{ color: 'var(--text-secondary)' }}><HelpCircle size={11} className="inline mr-1" />The required Secrets can be bound now, or retry after adding them to the Secrets Vault.</p>}</div>}
+        {selected.length > 0 && envNames.length > 0 && <div className="space-y-2 rounded-xl p-3" style={{ background: 'var(--bg-hover)' }}><div><p className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>Secrets bindings</p><p className="text-[10px] mt-1" style={{ color: 'var(--text-muted)' }}>Choose a Secret of the type MCP environment variable or save a new value. Values will not end up in the configuration or logs.</p></div>{Array.from(new Set(envNames)).map(envName => <EnvSecretBinding key={envName} token={token} envName={envName} labelHint={displayNames[selected.find(candidate => (candidate.env_names || []).includes(envName))?.candidate_id] || 'MCP'} options={envSecretOptions} value={bindings[envName]} onChange={secretId => setBindings(current => ({ ...current, [envName]: secretId }))} onSecretCreated={secret => setCreatedSecrets(current => [...current, secret])} />)}{missingBindings.length > 0 && <p className="text-[10px]" style={{ color: 'var(--text-secondary)' }}><HelpCircle size={11} className="inline mr-1" />A variable without a Secret is not set at all: the server may fail the check until you bind one.</p>}</div>}
       </>}
       <ErrorMessage>{error}</ErrorMessage>
       <div className="flex flex-wrap items-center justify-end gap-2"><button type="button" className="btn-ghost" onClick={onClose}>{updateItem ? 'Cancel' : 'Close'}</button><button disabled={previewing || saving} className="btn-primary flex items-center gap-2" data-testid="personal-mcp-submit">{(previewing || saving) && <Loader size={13} className="animate-spin" />}{preview ? (updateItem ? 'Update and check' : 'Connect and check') : 'Show preview'}</button></div>

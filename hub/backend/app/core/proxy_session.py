@@ -120,6 +120,7 @@ from app.core.secrets.crypto import SecretValue
 from app.core.secrets.runtime import legacy_secret_value, resolve_agent_secret
 from app.models.secret import SecretPurpose
 from app.core.repeat_guard import RepeatGuard
+from app.core.mcp_recheck import MCP_RECHECK, McpRecheck
 from app.core.tool_offer import LOAD_TOOLS, ToolOffer
 from app.core.task_output import (
     STOP_REASON_OUTPUT_INVALID,
@@ -1759,6 +1760,7 @@ async def _call_llm_with_tools(
     loop_signals: dict[str, Any] | None = None,
     tool_offer: ToolOffer | None = None,
     output_gate: OutputGate | None = None,
+    mcp_recheck: McpRecheck | None = None,
 ) -> tuple[str | None, dict[str, Any] | None, int, int, str, int, int]:
     """Call LLM with workspace tools + close_session, looping on tool calls.
 
@@ -2306,10 +2308,13 @@ async def _call_llm_with_tools(
             offered = [*(workspace_ant_tools or []), *(mcp_ant_tools or [])]
             if tool_offer is not None:
                 offered = tool_offer.offered(offered, "anthropic")
+            if mcp_recheck is not None:
+                offered.append(mcp_recheck.schema("anthropic"))
             return stable_tool_schemas([*offered, _ant_close])
 
         all_ant_tools = _ant_tools_now()
         _offer_version = tool_offer.version if tool_offer is not None else 0
+        _recheck_version = mcp_recheck.version if mcp_recheck is not None else 0
         working: list[dict[str, Any]] = list(history)
         _working_ref["messages"] = working
 
@@ -2330,6 +2335,9 @@ async def _call_llm_with_tools(
                 if tool_offer.version != _offer_version:
                     _offer_version = tool_offer.version
                     all_ant_tools = _ant_tools_now()
+            if mcp_recheck is not None and mcp_recheck.version != _recheck_version:
+                _recheck_version = mcp_recheck.version
+                all_ant_tools = _ant_tools_now()
             assembly = await _assemble_request(
                 working,
                 all_ant_tools,
@@ -2468,6 +2476,18 @@ async def _call_llm_with_tools(
                         "type": "tool_result",
                         "tool_use_id": tool_id,
                         "content": tool_offer.load(tool_input_data),
+                    })
+                elif tool_name == MCP_RECHECK and mcp_recheck is not None:
+                    await _emit_tool_call_event(
+                        room_id=room_id, session_id=session_id, task_id=task_id,
+                        agent_id=actor_agent_id, actor_label=actor_label,
+                        tool_name=tool_name, args=tool_input_data, db=db,
+                        subtask_activity=call_subtask_activity,
+                    )
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": tool_id,
+                        "content": await mcp_recheck.run(db, tool_input_data),
                     })
                 elif mcp_bindings and tool_name in mcp_bindings:
                     await _touch_run_boundary()
@@ -2889,10 +2909,13 @@ async def _call_llm_with_tools(
         offered = [*(workspace_oai_tools or []), *(mcp_oai_tools or [])]
         if tool_offer is not None:
             offered = tool_offer.offered(offered, "openai")
+        if mcp_recheck is not None:
+            offered.append(mcp_recheck.schema("openai"))
         return stable_tool_schemas([*offered, _oai_close])
 
     all_oai_tools = _oai_tools_now()
     _offer_version = tool_offer.version if tool_offer is not None else 0
+    _recheck_version = mcp_recheck.version if mcp_recheck is not None else 0
     create_extra: dict[str, Any] = {}
     if provider == "openrouter" and llm_config.get("session_logging") and or_session_id:
         create_extra["extra_body"] = {"session_id": or_session_id}
@@ -2923,6 +2946,9 @@ async def _call_llm_with_tools(
             if tool_offer.version != _offer_version:
                 _offer_version = tool_offer.version
                 all_oai_tools = _oai_tools_now()
+        if mcp_recheck is not None and mcp_recheck.version != _recheck_version:
+            _recheck_version = mcp_recheck.version
+            all_oai_tools = _oai_tools_now()
         assembly_oai = await _assemble_request(
             working_oai,
             all_oai_tools,
@@ -3060,6 +3086,18 @@ async def _call_llm_with_tools(
                     "role": "tool",
                     "tool_call_id": tc.id,
                     "content": tool_offer.load(tool_args),
+                })
+            elif tc.function.name == MCP_RECHECK and mcp_recheck is not None:
+                await _emit_tool_call_event(
+                    room_id=room_id, session_id=session_id, task_id=task_id,
+                    agent_id=actor_agent_id, actor_label=actor_label,
+                    tool_name=tc.function.name, args=tool_args, db=db,
+                    subtask_activity=call_subtask_activity,
+                )
+                working_oai.append({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": await mcp_recheck.run(db, tool_args),
                 })
             elif mcp_bindings and tc.function.name in mcp_bindings:
                 await _touch_run_boundary()
@@ -4674,8 +4712,29 @@ async def _run_proxy_loop(
     # Only the executor's own failures can block the task: a server outside
     # its scope is not its capability, broken or not.
     _mcp_failure_note = ""
+    if _mcp_failures and _mcp_user_id and task_requires_mcp_capability(
+        f"{task.title}\n{task.description}", _mcp_failures
+    ):
+        # The task names a server whose check failed: run that check once more
+        # (forced, with an OAuth token refresh) before parking the task — the
+        # owner's "Check again", done for a run nobody is watching.
+        from app.core.mcp_recheck import recheck_room_mcp
+
+        _rechecked = await recheck_room_mcp(
+            db,
+            room_id=room_id,
+            user_id=_mcp_user_id,
+            agent_id=agent_session.agent_id,
+            only_ids={failure.installed_item_id for failure in _mcp_failures},
+        )
+        if any(outcome.available for outcome in _rechecked):
+            _mcp_ant_tools, _mcp_oai_tools, _mcp_bindings, _mcp_failures = await _discover_mcp(
+                agent_session.agent_id
+            )
+            if cm_session.agent_id == agent_session.agent_id:
+                _cm_mcp_base = (_mcp_ant_tools, _mcp_oai_tools, _mcp_bindings, _mcp_failures)
     if _mcp_failures:
-        _mcp_failure_note = format_mcp_failure_note(_mcp_failures)
+        _mcp_failure_note = format_mcp_failure_note(_mcp_failures, recheck_tool=True)
         if task_requires_mcp_capability(
             f"{task.title}\n{task.description}",
             _mcp_failures,
@@ -4733,6 +4792,26 @@ async def _run_proxy_loop(
         ),
         mcp_schemas=_agent_mcp_ant,
     )
+
+    # The agent's own "Check again" (mcp_recheck): offered whenever the room
+    # has an MCP server in its scope, working or not, because a server can
+    # fail mid-run too. It updates _agent_mcp_* in place.
+    _agent_recheck: McpRecheck | None = None
+    if _mcp_user_id and (_agent_mcp_bindings or _mcp_failures):
+        async def _rediscover_agent_mcp() -> tuple[list, list, dict]:
+            ant, oai, bindings, _failures = await _discover_mcp(agent_session.agent_id)
+            return with_vision_override_tools(agent_llm_config, ant, oai, bindings)
+
+        _agent_recheck = McpRecheck(
+            room_id=room_id,
+            user_id=_mcp_user_id,
+            agent_id=agent_session.agent_id,
+            ant=_agent_mcp_ant,
+            oai=_agent_mcp_oai,
+            bindings=_agent_mcp_bindings,
+            rediscover=_rediscover_agent_mcp,
+            tool_offer=_agent_offer,
+        )
 
     _start_ts = datetime.now(timezone.utc)
     run_clock.reset(task.id)  # a retry starts with a clean wait credit
@@ -4887,6 +4966,7 @@ async def _run_proxy_loop(
                         usage_stats=_agent_usage,
                         tool_offer=_agent_offer,
                         output_gate=_output_gate,
+                        mcp_recheck=_agent_recheck,
                     ),
                     room_id=room_id,
                     agent_id=agent_session.agent_id,

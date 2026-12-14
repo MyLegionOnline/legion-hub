@@ -32,6 +32,7 @@ def _session(room_id=None, agent_id=None):
     s.kind = "proxy_agent"
     s.plan_id = None
     s.pending_actions = None
+    s.task_id = None
     return s
 
 
@@ -182,6 +183,76 @@ async def test_apply_close_actions_volume_write_failure_logged_not_raised():
 
     event_types = [c.kwargs["event_type"] for c in me.call_args_list]
     assert "FILE_CHANGED" in event_types
+
+
+# ── task sessions: close-time writes land on the task branch ───────────────
+
+_EMPTY_OUTCOME = {
+    "file_changes": [{"path": "/docs/report.md", "created": True}],
+    "touched_goal_ids": set(),
+    "created_tasks": [],
+    "reopened_goals": {},
+    "terminal_task_ids": set(),
+    "failed_task_ids": set(),
+}
+
+
+async def _close_task_session(tree):
+    session = _session()
+    session.task_id = uuid4()
+    actions = SessionCloseActions(file_writes=[
+        FileWrite(path="docs/report.md", content="r"),
+    ])
+    with patch.object(_sc, "_do_apply", new_callable=AsyncMock, return_value=_EMPTY_OUTCOME), \
+         patch.object(_sc, "filter_by_kind", return_value=(actions, None)), \
+         patch("app.core.events.emit_event", new_callable=AsyncMock), \
+         patch("app.core.task_trees.tree_of_task_id", new_callable=AsyncMock,
+               return_value=tree), \
+         patch("app.core.room_git_flow.pin_task_head", new_callable=AsyncMock) as pin, \
+         patch("app.core.room_git_flow.room_working_branch", new_callable=AsyncMock,
+               return_value="dev"), \
+         patch("app.core.workspaced_client.write_workspace_file", new_callable=AsyncMock) as mw:
+        await _sc.apply_close_actions(session, actions, AsyncMock())
+    return session, pin, mw
+
+
+@pytest.mark.asyncio
+async def test_close_writes_go_to_task_worktree():
+    """A task with its own worktree: the close-time copy commits in that tree,
+    never on the shared checkout (which sits on the working branch)."""
+    _, pin, mw = await _close_task_session("abcd1234")
+    kw = mw.call_args.kwargs
+    assert kw["tree"] == "abcd1234"
+    assert kw["protected_branches"] == ["dev"]
+    pin.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_close_writes_pin_task_head_without_worktree():
+    session, pin, mw = await _close_task_session(None)
+    pin.assert_awaited_once()
+    assert pin.call_args.args[1] == session.task_id
+    kw = mw.call_args.kwargs
+    assert "tree" not in kw
+    assert kw["protected_branches"] == ["dev"]
+
+
+@pytest.mark.asyncio
+async def test_close_write_on_protected_branch_does_not_raise():
+    from app.core import workspaced_client as wsd
+
+    session = _session()
+    session.task_id = uuid4()
+    actions = SessionCloseActions(file_writes=[FileWrite(path="a.md", content="a")])
+    err = wsd.WorkspaceBranchProtectedError.__new__(wsd.WorkspaceBranchProtectedError)
+    with patch.object(_sc, "_do_apply", new_callable=AsyncMock, return_value=_EMPTY_OUTCOME), \
+         patch.object(_sc, "filter_by_kind", return_value=(actions, None)), \
+         patch("app.core.events.emit_event", new_callable=AsyncMock), \
+         patch.object(_sc, "_task_write_target", new_callable=AsyncMock,
+                      return_value={"protected_branches": ["dev"]}), \
+         patch("app.core.workspaced_client.write_workspace_file", new_callable=AsyncMock,
+               side_effect=err):
+        await _sc.apply_close_actions(session, actions, AsyncMock())
 
 
 # ── FILE_CHANGED events — no file_id ─────────────────────────────────────────

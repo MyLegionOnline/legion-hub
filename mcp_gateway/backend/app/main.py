@@ -19,7 +19,7 @@ from app import account_keys, config, metrics, oauth_client, oauth_probe, server
 from app.account_keys import Caller
 from app.cache import CatalogCache
 from app.market_client import MarketClient
-from app.mcp_client import McpHttpClient, normalize_tools, tools_fingerprint
+from app.mcp_client import TOOLS_REJECT_REASONS, McpHttpClient, normalize_tools, tools_fingerprint
 from app.quota import verify_call_credits
 from app.schemas import (
     DiscoveryRequest,
@@ -478,12 +478,34 @@ _DISCOVERY_MESSAGES = {
     "mcp_unreachable": "MCP server is unavailable",
     "mcp_protocol_error": "MCP server protocol validation failed",
     "mcp_bad_response": "MCP server returned an invalid response",
+    "mcp_too_many_tools": "MCP server lists more tools than allowed",
+    "mcp_tools_too_large": "MCP tool metadata is larger than allowed",
     "mcp_http_error": "MCP server returned an HTTP error",
     "mcp_secret_unavailable": "MCP authorization is not configured",
     "mcp_oauth_required": "MCP server requires an OAuth login",
 }
 #: Not retryable: pressing "check again" cannot produce a login.
 _DISCOVERY_RETRYABLE = {"mcp_unreachable", "mcp_http_error"}
+
+
+def _discovery_error_facts(exc: HTTPException) -> dict[str, Any]:
+    """reason/actual/limit/tool of a tools/list rejection, already bounded."""
+
+    detail = exc.detail
+    if not isinstance(detail, dict):
+        return {}
+    facts: dict[str, Any] = {}
+    reason = detail.get("reason")
+    if isinstance(reason, str) and reason in TOOLS_REJECT_REASONS:
+        facts["reason"] = reason
+    for key in ("actual", "limit"):
+        value = detail.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            facts[key] = value
+    tool = detail.get("tool")
+    if isinstance(tool, str) and len(tool) <= 255:
+        facts["tool"] = tool
+    return facts
 
 
 def _discovery_error_code(exc: HTTPException) -> str:
@@ -502,13 +524,16 @@ def _discovery_response_error(
     correlation_id: str,
     code: str,
     provider: str | None = None,
+    facts: dict[str, Any] | None = None,
 ) -> JSONResponse:
+    facts = facts or {}
     error = McpError(
         code=code,
         message=_DISCOVERY_MESSAGES[code],
         retryable=code in _DISCOVERY_RETRYABLE,
         retry_after_seconds=None,
         provider=provider if code == "mcp_oauth_required" else None,
+        **facts,
     )
     body = DiscoveryResponse(
         installed_item_id=installed_item_id,
@@ -584,6 +609,7 @@ async def discover_tools(
             correlation_id=correlation_id,
             code=code,
             provider=provider,
+            facts=_discovery_error_facts(exc),
         )
 
 

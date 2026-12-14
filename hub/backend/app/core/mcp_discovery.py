@@ -33,19 +33,65 @@ from app.schemas.mcp_connection import McpConnectionStatusOut
 logger = logging.getLogger(__name__)
 
 SNAPSHOT_TTL_SECONDS = 60
-MAX_TOOLS = 128
-MAX_TOOL_SNAPSHOT_BYTES = 256 * 1024
+#: Same ceilings as the Gateway (mcp_gateway/backend/app/mcp_client.py).
+#: MCP tools reach an agent deferred, so a few hundred tools are affordable.
+MAX_TOOLS = 512
+MAX_TOOL_SNAPSHOT_BYTES = 1024 * 1024
+#: A longer description is cut to this many UTF-8 bytes, never rejected.
+MAX_TOOL_DESCRIPTION_BYTES = 4096
 MAX_OPERATION_SECONDS = 10
+#: A "checking" row older than this was left by a probe that never finished
+#: (a restart, a cancelled session); it no longer holds off automatic checks.
+STALE_CHECKING_SECONDS = MAX_OPERATION_SECONDS * 6
+#: An OAuth link whose probe failed on authorization gets one forced token
+#: refresh and one more probe — the same rule as a live call's 401.
+_OAUTH_RETRY_CODES = frozenset({"mcp_auth_failed", "mcp_oauth_required"})
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,255}$")
 _SAFE_ERROR_CODES = {
     "mcp_auth_failed",
     "mcp_unreachable",
     "mcp_protocol_error",
     "mcp_bad_response",
+    "mcp_too_many_tools",
+    "mcp_tools_too_large",
     "mcp_http_error",
     "mcp_secret_unavailable",
     "mcp_oauth_required",
 }
+
+#: Which tools/list check failed. Gateway sends one of these with
+#: mcp_bad_response / mcp_too_many_tools / mcp_tools_too_large; anything else
+#: is dropped and the card falls back to the code's generic text.
+_REJECT_REMEDIES: dict[str, str] = {
+    "tools_not_list": "tools/list must return result.tools as a JSON array.",
+    "tool_count": "Expose fewer tools on this server (for example, split it into several MCP servers), then run the check again.",
+    "tool_not_object": "Every entry of tools/list must be an object with a string \"name\".",
+    "tool_name": "Tool names may use only letters, digits and _ . : - (up to 255 characters).",
+    "duplicate_tool_name": "Each tool name must be unique within tools/list.",
+    "description_type": "A tool \"description\" must be a string.",
+    "input_schema": "A tool \"inputSchema\" must be a JSON object nested at most 20 levels deep.",
+    "input_schema_size": "Shorten this tool's inputSchema, then run the check again.",
+    "snapshot_size": "Shorten tool descriptions and schemas or expose fewer tools, then run the check again.",
+}
+
+
+class McpToolsRejected(ValueError):
+    """tools/list failed a Hub check; carries the facts for the card."""
+
+    def __init__(
+        self,
+        code: str,
+        reason: str,
+        *,
+        actual: int | None = None,
+        limit: int | None = None,
+        tool: str | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.code = code
+        self.facts = _safe_reject_facts(
+            {"reason": reason, "actual": actual, "limit": limit, "tool": tool}
+        )
 
 #: A provider label is upstream-derived data that reached us through Gateway.
 #: Hub re-checks it instead of trusting the hop: display-safe characters only,
@@ -69,8 +115,18 @@ _ERRORS: dict[str, dict[str, Any]] = {
         "retryable": False,
     },
     "mcp_bad_response": {
-        "message": "HTTP MCP returned an invalid response.",
+        "message": "HTTP MCP returned tool metadata the Hub cannot accept.",
         "remedy": "Check the MCP tools/list format and run the check again.",
+        "retryable": False,
+    },
+    "mcp_too_many_tools": {
+        "message": "HTTP MCP lists more tools than the Hub accepts.",
+        "remedy": _REJECT_REMEDIES["tool_count"],
+        "retryable": False,
+    },
+    "mcp_tools_too_large": {
+        "message": "HTTP MCP tool metadata is larger than the Hub accepts.",
+        "remedy": _REJECT_REMEDIES["snapshot_size"],
         "retryable": False,
     },
     "mcp_http_error": {
@@ -160,10 +216,72 @@ def _safe_provider(value: Any) -> str | None:
     return cleaned
 
 
-def _safe_error(code: str, correlation_id: str, provider: str | None = None) -> dict[str, Any]:
+def _safe_reject_facts(raw: Any) -> dict[str, Any]:
+    """Keep only bounded reason/actual/limit/tool values of a tools/list rejection."""
+
+    if not isinstance(raw, dict):
+        return {}
+    facts: dict[str, Any] = {}
+    reason = raw.get("reason")
+    if isinstance(reason, str) and reason in _REJECT_REMEDIES:
+        facts["reason"] = reason
+    for key in ("actual", "limit"):
+        value = raw.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 2**40:
+            facts[key] = value
+    tool = raw.get("tool")
+    if isinstance(tool, str) and _TOOL_NAME_RE.fullmatch(tool):
+        facts["tool"] = tool[:120]
+    return facts
+
+
+def _size(value: int) -> str:
+    if value >= 1024 * 1024:
+        return f"{value / (1024 * 1024):.1f} MiB"
+    if value >= 1024:
+        return f"{value / 1024:.0f} KiB"
+    return f"{value} B"
+
+
+def _reject_message(code: str, facts: dict[str, Any]) -> str | None:
+    """A card sentence with the measured numbers, or None to use the generic one."""
+
+    reason = facts.get("reason")
+    actual, limit, tool = facts.get("actual"), facts.get("limit"), facts.get("tool")
+    where = f" (tool \"{tool}\")" if tool else ""
+    if reason == "tool_count" and actual is not None and limit is not None:
+        return f"HTTP MCP lists {actual} tools; the Hub accepts at most {limit} per server."
+    if reason == "snapshot_size" and actual is not None and limit is not None:
+        return (
+            f"HTTP MCP tool metadata (names, descriptions, schemas) is {_size(actual)}; "
+            f"the Hub accepts at most {_size(limit)} per server."
+        )
+    if reason == "input_schema_size" and actual is not None and limit is not None:
+        return f"An MCP tool inputSchema{where} is {_size(actual)}; the Hub accepts at most {_size(limit)}."
+    if reason and code == "mcp_bad_response":
+        what = {
+            "tools_not_list": "tools/list did not return a list of tools",
+            "tool_not_object": "a tools/list entry is not a tool object",
+            "tool_name": "a tool name has characters the Hub does not accept",
+            "duplicate_tool_name": "a tool name appears more than once",
+            "description_type": "a tool description is not a string",
+            "input_schema": "a tool inputSchema is not a valid JSON object",
+        }.get(reason)
+        if what:
+            return f"HTTP MCP returned tool metadata the Hub cannot accept: {what}{where}."
+    return None
+
+
+def _safe_error(
+    code: str,
+    correlation_id: str,
+    provider: str | None = None,
+    facts: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     details = _ERRORS.get(code, _ERRORS["mcp_http_error"])
     code = code if code in _SAFE_ERROR_CODES else "mcp_http_error"
     message = details["message"]
+    remedy = details["remedy"]
     extra: dict[str, Any] = {}
     provider = _safe_provider(provider) if code == "mcp_oauth_required" else None
     if provider:
@@ -171,10 +289,16 @@ def _safe_error(code: str, correlation_id: str, provider: str | None = None) -> 
         # "who exactly is asking for a sign-in" instead of a silent check failure.
         message = f"The server requires a sign-in at the provider ({provider})."
         extra["provider"] = provider
+    if code in {"mcp_bad_response", "mcp_too_many_tools", "mcp_tools_too_large"}:
+        facts = _safe_reject_facts(facts)
+        message = _reject_message(code, facts) or message
+        if facts.get("reason"):
+            remedy = _REJECT_REMEDIES[facts["reason"]]
+        extra.update(facts)
     return {
         "code": code,
         "message": message,
-        "remedy": details["remedy"],
+        "remedy": remedy,
         "retryable": bool(details["retryable"]),
         "details": extra,
         "correlation_id": correlation_id,
@@ -195,26 +319,33 @@ def _normalize_tools(raw_tools: Iterable[Any]) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
     for raw in raw_tools:
         if not isinstance(raw, dict):
-            raise ValueError("tool is not an object")
+            raise McpToolsRejected("mcp_bad_response", "tool_not_object")
         name = raw.get("name")
         if not isinstance(name, str) or not _TOOL_NAME_RE.fullmatch(name):
-            raise ValueError("tool name is invalid")
+            raise McpToolsRejected("mcp_bad_response", "tool_name")
         description = raw.get("description", "")
         if description is None:
             description = ""
-        if not isinstance(description, str) or len(description) > 4096:
-            raise ValueError("tool description is invalid")
+        if not isinstance(description, str):
+            raise McpToolsRejected("mcp_bad_response", "description_type", tool=name)
+        encoded_description = description.encode("utf-8")
+        if len(encoded_description) > MAX_TOOL_DESCRIPTION_BYTES:
+            description = encoded_description[:MAX_TOOL_DESCRIPTION_BYTES].decode("utf-8", errors="ignore")
         schema = raw.get("inputSchema", raw.get("input_schema", {"type": "object"}))
         if not isinstance(schema, dict):
-            raise ValueError("tool input schema is invalid")
+            raise McpToolsRejected("mcp_bad_response", "input_schema", tool=name)
         normalized.append({"name": name, "description": description, "inputSchema": schema})
-        if len(normalized) > MAX_TOOLS:
-            raise ValueError("too many tools")
+    if len(normalized) > MAX_TOOLS:
+        raise McpToolsRejected(
+            "mcp_too_many_tools", "tool_count", actual=len(normalized), limit=MAX_TOOLS
+        )
     if not normalized:
         raise ValueError("tools list is empty")
     encoded = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     if len(encoded) > MAX_TOOL_SNAPSHOT_BYTES:
-        raise ValueError("tools snapshot is too large")
+        raise McpToolsRejected(
+            "mcp_tools_too_large", "snapshot_size", actual=len(encoded), limit=MAX_TOOL_SNAPSHOT_BYTES
+        )
     return normalized
 
 
@@ -434,6 +565,18 @@ def _response_error(body: Any, *, status_code: int | None = None) -> str:
     return _safe_code(None, status_code=status_code)
 
 
+def _response_facts(body: Any) -> dict[str, Any]:
+    """reason/actual/limit/tool of a Gateway tools/list rejection, re-checked."""
+
+    if not isinstance(body, dict):
+        return {}
+    for key in ("error", "detail"):
+        section = body.get(key)
+        if isinstance(section, dict):
+            return _safe_reject_facts(section)
+    return {}
+
+
 def _response_provider(body: Any) -> str | None:
     """Pull the OAuth provider label out of a Gateway error body, if any."""
 
@@ -444,6 +587,91 @@ def _response_provider(body: Any) -> str | None:
         if isinstance(section, dict):
             return _safe_provider(section.get("provider"))
     return None
+
+
+def _checking_is_stale(snapshot: McpConnectionSnapshot) -> bool:
+    updated = _aware(getattr(snapshot, "updated_at", None))
+    return updated is None or (_utcnow() - updated).total_seconds() > STALE_CHECKING_SECONDS
+
+
+async def _probe_once(
+    db: AsyncSession,
+    item: UserInstalledItem,
+    snapshot: McpConnectionSnapshot,
+) -> tuple[str | None, str | None, dict[str, Any], list[dict[str, Any]]]:
+    """One initialize/tools-list probe: (error_code, provider, facts, tools)."""
+
+    error_code: str | None = None
+    error_provider: str | None = None
+    error_facts: dict[str, Any] = {}
+    tools: list[dict[str, Any]] = []
+    mode = "none"
+    try:
+        mode, binding_id = _safe_auth(item)
+        headers: dict[str, str] = {}
+        if mode in {"bearer", "oauth"}:
+            headers = await resolve_mcp_upstream_auth(
+                db=db,
+                owner_id=item.user_id,
+                installed_item_id=item.id,
+                binding_id=binding_id,
+                request_id=uuid4(),
+            )
+        # Correlation is safe metadata and is intentionally separate from
+        # the credential-bearing upstream header.
+        gateway_headers = dict(headers)
+        gateway_headers["X-Legion-Correlation-ID"] = snapshot.correlation_id or ""
+        body = await asyncio.wait_for(
+            _gateway_post(
+                "/v1/tools/discover",
+                item.user_id,
+                _ZERO_ROOM_ID,
+                {
+                    "installed_item_id": str(item.id),
+                    "market_item_id": None,
+                    "market_slug": None,
+                    "custom_config": _discovery_config(item),
+                },
+                extra_headers=gateway_headers,
+            ),
+            timeout=MAX_OPERATION_SECONDS,
+        )
+        if not isinstance(body, dict) or body.get("status") != "verified":
+            error_code = _response_error(body)
+            error_provider = _response_provider(body)
+            error_facts = _response_facts(body)
+        else:
+            tools = _normalize_tools(body.get("tools"))
+            calculated = _tools_fingerprint(tools)
+            if body.get("fingerprint") not in {None, calculated}:
+                error_code = "mcp_bad_response"
+    except secret_runtime.McpSecretUnavailable:
+        # For an OAuth item the "secret" is the provider's access token:
+        # missing or expired with no working refresh token, only a new
+        # login fixes it — not the mcp_header binding the generic remedy
+        # tells the person to assign.
+        error_code = "mcp_oauth_required" if mode == "oauth" else "mcp_secret_unavailable"
+    except httpx.HTTPStatusError as exc:
+        error_body: Any = None
+        try:
+            error_body = exc.response.json()
+        except Exception:
+            error_body = None
+        error_code = _response_error(error_body, status_code=exc.response.status_code)
+        error_provider = _response_provider(error_body)
+        error_facts = _response_facts(error_body)
+    except (httpx.TimeoutException, TimeoutError):
+        error_code = "mcp_unreachable"
+    except McpToolsRejected as exc:
+        error_code = exc.code
+        error_facts = exc.facts
+    except (ValueError, TypeError, KeyError):
+        error_code = "mcp_bad_response"
+    except Exception:
+        # Do not log exception text: an HTTP client exception may include
+        # a URL or an upstream response body.
+        error_code = "mcp_unreachable"
+    return error_code, error_provider, error_facts, tools if error_code is None else []
 
 
 async def verify_mcp_connection(
@@ -474,7 +702,7 @@ async def verify_mcp_connection(
         _last_attempt[item.id] = now_monotonic
 
         snapshot = await ensure_snapshot(db, item)
-        if snapshot.status == "checking" and not force:
+        if snapshot.status == "checking" and not force and not _checking_is_stale(snapshot):
             return await _status_from_snapshot(db, item, snapshot)
         snapshot.status = "checking"
         snapshot.tools_snapshot = []
@@ -492,71 +720,33 @@ async def verify_mcp_connection(
             await commit()
 
         started = time.monotonic()
+        source_fingerprint: str | None = None
+        mode = "none"
         error_code: str | None = None
         error_provider: str | None = None
+        error_facts: dict[str, Any] = {}
         tools: list[dict[str, Any]] = []
-        source_fingerprint: str | None = None
         try:
             source_fingerprint = _source_fingerprint(item)
-            mode, binding_id = _safe_auth(item)
-            headers: dict[str, str] = {}
-            if mode in {"bearer", "oauth"}:
-                headers = await resolve_mcp_upstream_auth(
-                    db=db,
-                    owner_id=item.user_id,
-                    installed_item_id=item.id,
-                    binding_id=binding_id,
-                    request_id=uuid4(),
-                )
-            # Correlation is safe metadata and is intentionally separate from
-            # the credential-bearing upstream header.
-            gateway_headers = dict(headers)
-            gateway_headers["X-Legion-Correlation-ID"] = snapshot.correlation_id or ""
-            body = await asyncio.wait_for(
-                _gateway_post(
-                    "/v1/tools/discover",
-                    item.user_id,
-                    _ZERO_ROOM_ID,
-                    {
-                        "installed_item_id": str(item.id),
-                        "market_item_id": None,
-                        "market_slug": None,
-                        "custom_config": _discovery_config(item),
-                    },
-                    extra_headers=gateway_headers,
-                ),
-                timeout=MAX_OPERATION_SECONDS,
-            )
-            if not isinstance(body, dict) or body.get("status") != "verified":
-                error_code = _response_error(body)
-                error_provider = _response_provider(body)
-            else:
-                tools = _normalize_tools(body.get("tools"))
-                calculated = _tools_fingerprint(tools)
-                if body.get("fingerprint") not in {None, calculated}:
-                    error_code = "mcp_bad_response"
-        except secret_runtime.McpSecretUnavailable:
-            # For an OAuth item the "secret" is the provider's access token:
-            # missing or expired with no working refresh token, only a new
-            # login fixes it — not the mcp_header binding the generic remedy
-            # tells the person to assign.
-            error_code = "mcp_oauth_required" if mode == "oauth" else "mcp_secret_unavailable"
-        except httpx.HTTPStatusError as exc:
-            body: Any = None
-            try:
-                body = exc.response.json()
-            except Exception:
-                body = None
-            error_code = _response_error(body, status_code=exc.response.status_code)
-            error_provider = _response_provider(body)
-        except (httpx.TimeoutException, TimeoutError):
-            error_code = "mcp_unreachable"
-        except (ValueError, TypeError, KeyError):
+            mode, _ = _safe_auth(item)
+        except (TypeError, ValueError, KeyError):
             error_code = "mcp_bad_response"
-        except Exception:
-            # Do not log exception text: an HTTP client exception may include
-            # a URL or an upstream response body.
-            error_code = "mcp_unreachable"
+        if error_code is None:
+            error_code, error_provider, error_facts, tools = await _probe_once(db, item, snapshot)
+        if error_code in _OAUTH_RETRY_CODES and mode == "oauth":
+            # The provider ended the access token early (or never told us when
+            # it expires): refresh it once and look again, so an agent run
+            # does not stall on something no person has to do.
+            refreshed = await secret_runtime.force_refresh_mcp_oauth_token(
+                db=db,
+                owner_id=item.user_id,
+                installed_item_id=item.id,
+                request_id=uuid4(),
+            )
+            if refreshed:
+                error_code, error_provider, error_facts, tools = await _probe_once(
+                    db, item, snapshot
+                )
 
         snapshot.checked_at = _utcnow()
         snapshot.latency_ms = min(2**31 - 1, max(0, int((time.monotonic() - started) * 1000)))
@@ -579,6 +769,7 @@ async def verify_mcp_connection(
                 error_code,
                 snapshot.correlation_id or f"mcpd_hub_{uuid4().hex}",
                 error_provider,
+                error_facts,
             )
         record_mcp_discovery(
             origin="http_link",

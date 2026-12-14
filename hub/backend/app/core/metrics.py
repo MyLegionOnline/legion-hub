@@ -1147,6 +1147,8 @@ _MCP_METRIC_CODES = frozenset({
     "mcp_unreachable",
     "mcp_protocol_error",
     "mcp_bad_response",
+    "mcp_too_many_tools",
+    "mcp_tools_too_large",
     "mcp_http_error",
     # A separate code, not mcp_auth_failed: the server did not reject the token, it asks
     # for a sign-in (internal design notes Stage 0). Merged into "none" it would be invisible.

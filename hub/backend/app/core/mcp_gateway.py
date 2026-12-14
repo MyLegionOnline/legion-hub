@@ -535,6 +535,8 @@ _MCP_FAILURE_REASON = {
     "mcp_unreachable": "the MCP endpoint is unavailable",
     "mcp_protocol_error": "the MCP protocol is not supported",
     "mcp_bad_response": "the MCP response is invalid",
+    "mcp_too_many_tools": "the MCP server lists more tools than the Hub accepts",
+    "mcp_tools_too_large": "the MCP tool metadata is larger than the Hub accepts",
     "mcp_http_error": "HTTP MCP returned an error",
     # internal design notes Stage 0 — the agent must understand that there is nothing to fix:
     # the owner needs to sign in at the provider, not retry.
@@ -551,8 +553,14 @@ def _safe_mcp_display_name(item: Any) -> str:
     return value[:120] or "HTTP MCP"
 
 
-def format_mcp_failure_note(failures: list[McpCapabilityFailure]) -> str:
-    """Build the only MCP-unavailable text allowed into LLM context."""
+def format_mcp_failure_note(
+    failures: list[McpCapabilityFailure], *, recheck_tool: bool = False
+) -> str:
+    """Build the only MCP-unavailable text allowed into LLM context.
+
+    *recheck_tool*: the session offers ``mcp_recheck``, so the note points at
+    it instead of only at a Retry by the owner.
+    """
 
     if not failures:
         return ""
@@ -565,6 +573,11 @@ def format_mcp_failure_note(failures: list[McpCapabilityFailure]) -> str:
         "guess Secrets. Use only the MCP tools explicitly provided; "
         "this capability needs a Retry after the fix."
     )
+    if recheck_tool:
+        lines.append(
+            "When you need one of these servers, call mcp_recheck(server=<name>) to run "
+            "its check again; tools that pass join your list from the next step."
+        )
     return "\n".join(lines)
 
 

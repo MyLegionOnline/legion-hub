@@ -1317,6 +1317,38 @@ async def _do_apply(
     return outcome
 
 
+async def _task_write_target(room_id, session, db: AsyncSession) -> dict[str, Any]:
+    """Where a task session's close-time ``file_writes`` must commit.
+
+    Same rules as the write_file tool: a task with its own worktree writes
+    there, otherwise HEAD is pinned to ``task/<id>``; the room's working branch
+    is protected either way. Without this the close-time copy of a file the
+    agent already wrote landed on the shared checkout's branch (the working
+    branch once tasks got worktrees), and the task branch diverged add/add.
+    Empty for sessions without a task.
+    """
+    task_id = getattr(session, "task_id", None)
+    if room_id is None or task_id is None:
+        return {}
+    target: dict[str, Any] = {}
+    try:
+        from app.core.room_git_flow import pin_task_head, room_working_branch
+        from app.core.task_trees import tree_of_task_id
+
+        tree = await tree_of_task_id(task_id, db)
+        if tree:
+            target["tree"] = tree
+        else:
+            await pin_task_head(room_id, task_id, db)
+        target["protected_branches"] = [await room_working_branch(room_id, db)]
+    except Exception:  # noqa: BLE001 — never lose the write over routing
+        logger.warning(
+            "session_close: could not resolve the write target of task %s",
+            task_id, exc_info=True,
+        )
+    return target
+
+
 async def apply_close_actions(
     session: "Session",
     actions: SessionCloseActions,
@@ -1358,6 +1390,7 @@ async def apply_close_actions(
 
                 _agent_id = getattr(session, "agent_id", None)
                 _source = f"agent:{_agent_id}" if _agent_id else "agent"
+                _target = await _task_write_target(room_id, session, db)
                 for fw in filtered.file_writes:
                     try:
                         content_ws = fw.content
@@ -1372,6 +1405,12 @@ async def apply_close_actions(
                             _norm,
                             content_ws,
                             commit_message=f"{_source}: write {_norm}",
+                            **_target,
+                        )
+                    except _wsd.WorkspaceBranchProtectedError as _e:
+                        logger.warning(
+                            "session_close: %s not committed, workspace is on protected "
+                            "branch %s", fw.path, getattr(_e, "branch", "?"),
                         )
                     except Exception as _e:
                         logger.warning(

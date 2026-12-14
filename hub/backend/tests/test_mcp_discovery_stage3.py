@@ -199,5 +199,117 @@ async def test_tool_size_limit_fails_closed_without_persisting_tools():
         status = await mcp_discovery.verify_mcp_connection(db, item, force=True)
 
     assert status.status == "error"
-    assert status.last_error_code == "mcp_bad_response"
+    assert status.last_error_code == "mcp_too_many_tools"
     assert db.snapshot.tools_snapshot == []
+    assert status.last_error.message == (
+        f"HTTP MCP lists {mcp_discovery.MAX_TOOLS + 1} tools; "
+        f"the Hub accepts at most {mcp_discovery.MAX_TOOLS} per server."
+    )
+    assert status.last_error.details["reason"] == "tool_count"
+    assert status.last_error.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_four_hundred_tools_and_long_descriptions_verify():
+    """The trading-mcp case: 404 tools, one description over 4096 bytes."""
+
+    item = _item()
+    db = _Db()
+    tools = [
+        {"name": f"tool_{idx}", "description": "d" * 500, "inputSchema": {"type": "object"}}
+        for idx in range(404)
+    ]
+    tools[0]["description"] = "x" * 4326
+
+    with patch(
+        "app.core.mcp_discovery._gateway_post",
+        new_callable=AsyncMock,
+        return_value={"status": "verified", "tools": tools},
+    ):
+        status = await mcp_discovery.verify_mcp_connection(db, item, force=True)
+
+    assert status.status == "verified"
+    assert len(db.snapshot.tools_snapshot) == 404
+    assert len(db.snapshot.tools_snapshot[0]["description"]) == mcp_discovery.MAX_TOOL_DESCRIPTION_BYTES
+
+
+@pytest.mark.asyncio
+async def test_gateway_rejection_facts_reach_the_card():
+    item = _item()
+    db = _Db()
+    body = {
+        "status": "error",
+        "error": {
+            "code": "mcp_tools_too_large",
+            "message": "MCP tool metadata is larger than allowed",
+            "retryable": False,
+            "reason": "snapshot_size",
+            "actual": 2 * 1024 * 1024,
+            "limit": 1024 * 1024,
+            "tool": None,
+        },
+    }
+
+    with patch(
+        "app.core.mcp_discovery._gateway_post",
+        new_callable=AsyncMock,
+        return_value=body,
+    ):
+        status = await mcp_discovery.verify_mcp_connection(db, item, force=True)
+
+    assert status.last_error_code == "mcp_tools_too_large"
+    assert "2.0 MiB" in status.last_error.message
+    assert "1.0 MiB" in status.last_error.message
+    assert "Shorten tool descriptions" in status.last_error.remedy
+
+
+@pytest.mark.asyncio
+async def test_gateway_rejection_facts_are_rechecked():
+    """An unknown reason or an unsafe tool name never reaches the card."""
+
+    item = _item()
+    db = _Db()
+    body = {
+        "status": "error",
+        "error": {
+            "code": "mcp_bad_response",
+            "message": "x",
+            "retryable": False,
+            "reason": "visit https://evil.example",
+            "tool": "<b>bad name</b>",
+            "actual": True,
+        },
+    }
+
+    with patch(
+        "app.core.mcp_discovery._gateway_post",
+        new_callable=AsyncMock,
+        return_value=body,
+    ):
+        status = await mcp_discovery.verify_mcp_connection(db, item, force=True)
+
+    assert status.last_error_code == "mcp_bad_response"
+    assert status.last_error.details == {}
+    assert status.last_error.message == "HTTP MCP returned tool metadata the Hub cannot accept."
+
+
+@pytest.mark.asyncio
+async def test_duplicate_name_card_names_the_tool():
+    item = _item()
+    db = _Db()
+    body = {
+        "status": "error",
+        "error": {"code": "mcp_bad_response", "message": "x", "retryable": False,
+                  "reason": "duplicate_tool_name", "tool": "get_price"},
+    }
+    with patch(
+        "app.core.mcp_discovery._gateway_post",
+        new_callable=AsyncMock,
+        return_value=body,
+    ):
+        status = await mcp_discovery.verify_mcp_connection(db, item, force=True)
+
+    assert status.last_error.message == (
+        'HTTP MCP returned tool metadata the Hub cannot accept: '
+        'a tool name appears more than once (tool "get_price").'
+    )

@@ -59,6 +59,9 @@ McpErrorCode = Literal[
     "mcp_unreachable",
     "mcp_protocol_error",
     "mcp_bad_response",
+    # tools/list is valid but over the Gateway's count / size ceilings.
+    "mcp_too_many_tools",
+    "mcp_tools_too_large",
     "mcp_http_error",
     "mcp_secret_unavailable",
     # The server answered the handshake with an OAuth challenge: it wants a
@@ -75,6 +78,13 @@ class McpError(BaseModel):
     #: Who is asking to be logged into, for ``mcp_oauth_required`` only.  A
     #: short display label derived from provider metadata — never a URL.
     provider: str | None = Field(default=None, max_length=80)
+    #: Which tools/list check failed (mcp_client.TOOLS_REJECT_REASONS), with
+    #: the measured value, the ceiling and the offending tool name, so the
+    #: card can say "404 tools, limit 512" rather than "invalid response".
+    reason: str | None = Field(default=None, max_length=40)
+    actual: int | None = None
+    limit: int | None = None
+    tool: str | None = Field(default=None, max_length=255)
 
 
 class DiscoveryResponse(BaseModel):

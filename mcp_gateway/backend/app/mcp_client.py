@@ -13,10 +13,15 @@ from app import config
 
 
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,255}$")
-_MAX_TOOLS = 128
+#: Tool metadata ceilings. MCP tools reach an agent deferred (a catalogue line
+#: each, schemas on load_tools), so a large server is affordable; 512 tools and
+#: 1 MiB cover real catalogues such as an exchange API (404 tools, ~415 KB).
+#: Hub re-checks the same numbers in app.core.mcp_discovery.
+_MAX_TOOLS = 512
+#: A longer description is cut to this many UTF-8 bytes, never rejected.
 _MAX_DESCRIPTION_BYTES = 4096
 _MAX_SCHEMA_BYTES = 32 * 1024
-_MAX_SNAPSHOT_BYTES = 256 * 1024
+_MAX_SNAPSHOT_BYTES = 1024 * 1024
 _CLIENT_PROTOCOL_VERSION = "2025-03-26"
 _STREAMABLE_PROTOCOL_START = date(2025, 3, 26)
 _STATELESS_PROTOCOL_CUTOFF = date(2026, 7, 28)
@@ -25,6 +30,8 @@ _SAFE_MESSAGES = {
     "mcp_unreachable": "MCP server is unavailable",
     "mcp_protocol_error": "MCP server protocol validation failed",
     "mcp_bad_response": "MCP server returned an invalid response",
+    "mcp_too_many_tools": "MCP server lists more tools than allowed",
+    "mcp_tools_too_large": "MCP tool metadata is larger than allowed",
     "mcp_http_error": "MCP server returned an HTTP error",
     "mcp_secret_unavailable": "MCP authorization is not configured",
     "mcp_bad_request": "MCP request was invalid",
@@ -69,15 +76,56 @@ def _uses_initialized_notification(version: str) -> bool:
 #: Stage 4) can tell "our side never reached the MCP, refund" apart from
 #: "the MCP itself returned an error, settle" without parsing prose. Every
 #: raise in this module goes through here — no bare string details.
-def _mcp_error(code: str, message: str, *, reached_upstream: bool, status_code: int = 502) -> HTTPException:
-    return HTTPException(
-        status_code=status_code,
-        detail={
-            "code": code,
-            "reached_upstream": reached_upstream,
-            "message": _SAFE_MESSAGES.get(code, message),
-        },
-    )
+#: ``reason``/``actual``/``limit``/``tool`` say which tools/list check failed,
+#: so the person sees "404 tools, limit 512" instead of "invalid response".
+#: ``reason`` is one of TOOLS_REJECT_REASONS; ``tool`` is a name that already
+#: passed _TOOL_NAME, never free upstream text.
+def _mcp_error(
+    code: str,
+    message: str,
+    *,
+    reached_upstream: bool,
+    status_code: int = 502,
+    reason: str | None = None,
+    actual: int | None = None,
+    limit: int | None = None,
+    tool: str | None = None,
+) -> HTTPException:
+    detail: dict[str, Any] = {
+        "code": code,
+        "reached_upstream": reached_upstream,
+        "message": _SAFE_MESSAGES.get(code, message),
+    }
+    if reason is not None:
+        detail["reason"] = reason
+    if actual is not None:
+        detail["actual"] = actual
+    if limit is not None:
+        detail["limit"] = limit
+    if tool is not None and _TOOL_NAME.fullmatch(tool):
+        detail["tool"] = tool
+    return HTTPException(status_code=status_code, detail=detail)
+
+
+#: Why tools/list metadata was refused; Hub maps each to its own remedy.
+TOOLS_REJECT_REASONS = frozenset({
+    "tools_not_list",
+    "tool_count",
+    "tool_not_object",
+    "tool_name",
+    "duplicate_tool_name",
+    "description_type",
+    "input_schema",
+    "input_schema_size",
+    "snapshot_size",
+})
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def _auth_error(response: httpx.Response, *, reached_upstream: bool) -> HTTPException:
@@ -144,10 +192,28 @@ def _json_depth(value: Any, *, current: int = 0) -> int:
 def normalize_tools(tools: Any) -> list[dict[str, Any]]:
     """Validate external tool metadata before it can cross the Gateway boundary."""
 
+    def bad(reason: str, *, tool: str | None = None, actual: int | None = None, limit: int | None = None):
+        return _mcp_error(
+            "mcp_bad_response",
+            "MCP tool metadata is invalid",
+            reached_upstream=True,
+            reason=reason,
+            tool=tool,
+            actual=actual,
+            limit=limit,
+        )
+
     if not isinstance(tools, list):
-        raise _mcp_error("mcp_bad_response", "MCP tools payload is invalid", reached_upstream=True)
+        raise bad("tools_not_list")
     if len(tools) > _MAX_TOOLS:
-        raise _mcp_error("mcp_bad_response", "MCP tools payload is too large", reached_upstream=True)
+        raise _mcp_error(
+            "mcp_too_many_tools",
+            "MCP tools payload is too large",
+            reached_upstream=True,
+            reason="tool_count",
+            actual=len(tools),
+            limit=_MAX_TOOLS,
+        )
     if not tools:
         raise _mcp_error("mcp_protocol_error", "MCP server returned no tools", reached_upstream=True)
 
@@ -155,42 +221,54 @@ def normalize_tools(tools: Any) -> list[dict[str, Any]]:
     names: set[str] = set()
     for tool in tools:
         if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
-            raise _mcp_error("mcp_bad_response", "MCP tool metadata is invalid", reached_upstream=True)
+            raise bad("tool_not_object")
         name = tool["name"]
-        if len(name.encode("utf-8")) > 255 or not _TOOL_NAME.fullmatch(name) or name in names:
-            raise _mcp_error("mcp_bad_response", "MCP tool metadata is invalid", reached_upstream=True)
+        if len(name.encode("utf-8")) > 255 or not _TOOL_NAME.fullmatch(name):
+            raise bad("tool_name")
+        if name in names:
+            raise bad("duplicate_tool_name", tool=name)
         names.add(name)
 
         description = tool.get("description", "")
+        if description is None:
+            description = ""
         if not isinstance(description, str):
-            raise _mcp_error("mcp_bad_response", "MCP tool metadata is invalid", reached_upstream=True)
+            raise bad("description_type", tool=name)
         description = "".join(
             char
             for char in description
             if (ord(char) >= 0x20 and ord(char) != 0x7F) or char in {"\n", "\r", "\t"}
         )
-        if len(description.encode("utf-8")) > _MAX_DESCRIPTION_BYTES:
-            raise _mcp_error("mcp_bad_response", "MCP tool metadata is invalid", reached_upstream=True)
+        description = _truncate_utf8(description, _MAX_DESCRIPTION_BYTES)
 
         input_schema = tool.get("inputSchema", tool.get("input_schema", {}))
         if not isinstance(input_schema, dict) or _json_depth(input_schema) > 20:
-            raise _mcp_error("mcp_bad_response", "MCP tool metadata is invalid", reached_upstream=True)
+            raise bad("input_schema", tool=name)
         try:
             schema_json = json.dumps(input_schema, ensure_ascii=False, separators=(",", ":"))
             json.dumps(input_schema, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         except (TypeError, ValueError) as exc:
-            raise _mcp_error("mcp_bad_response", "MCP tool metadata is invalid", reached_upstream=True) from exc
-        if len(schema_json.encode("utf-8")) > _MAX_SCHEMA_BYTES:
-            raise _mcp_error("mcp_bad_response", "MCP tool metadata is invalid", reached_upstream=True)
+            raise bad("input_schema", tool=name) from exc
+        schema_bytes = len(schema_json.encode("utf-8"))
+        if schema_bytes > _MAX_SCHEMA_BYTES:
+            raise bad("input_schema_size", tool=name, actual=schema_bytes, limit=_MAX_SCHEMA_BYTES)
         normalized.append({"name": name, "description": description, "inputSchema": input_schema})
 
     normalized.sort(key=lambda tool: tool["name"])
     try:
         snapshot_json = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     except (TypeError, ValueError) as exc:
-        raise _mcp_error("mcp_bad_response", "MCP tool metadata is invalid", reached_upstream=True) from exc
-    if len(snapshot_json.encode("utf-8")) > _MAX_SNAPSHOT_BYTES:
-        raise _mcp_error("mcp_bad_response", "MCP tool metadata is invalid", reached_upstream=True)
+        raise bad("input_schema") from exc
+    snapshot_bytes = len(snapshot_json.encode("utf-8"))
+    if snapshot_bytes > _MAX_SNAPSHOT_BYTES:
+        raise _mcp_error(
+            "mcp_tools_too_large",
+            "MCP tool metadata is too large",
+            reached_upstream=True,
+            reason="snapshot_size",
+            actual=snapshot_bytes,
+            limit=_MAX_SNAPSHOT_BYTES,
+        )
     return normalized
 
 

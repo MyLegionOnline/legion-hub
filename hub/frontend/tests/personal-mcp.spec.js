@@ -177,6 +177,41 @@ test('managed MCP import starts with a mobile-safe config preview', async ({ pag
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });
 
+test('managed MCP env variable is bound to a Secret saved inside the import form', async ({ page }) => {
+  const envPreview = { ...preview, candidates: [{ ...preview.candidates[0], env_names: ['DEPWIRE_API_KEY'] }] };
+  await openConnections(page, { previewData: envPreview });
+  let secretRequest = null;
+  let createRequest = null;
+  await page.route('**/api/v1/secrets', async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    secretRequest = route.request().postDataJSON();
+    return route.fulfill({ status: 201, json: { id: ids.secret, kind: 'mcp_env', label: secretRequest.label, state: 'active', version: 1 } });
+  });
+  await page.route('**/api/v1/personal-mcps', async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    createRequest = route.request().postDataJSON();
+    return route.fulfill({ status: 201, json: verifiedMcp() });
+  });
+  await page.getByRole('button', { name: 'Add an MCP', exact: true }).click();
+  await expect(page.getByTestId('personal-mcp-secrets-help')).toContainText('MCP environment variable');
+  await page.getByTestId('personal-mcp-config-input').fill(JSON.stringify({
+    mcpServers: { depwire: { command: 'npx', args: ['-y', 'depwire-cli', 'mcp'], env: { DEPWIRE_API_KEY: '' } } },
+  }));
+  await page.getByTestId('personal-mcp-submit').click();
+
+  const select = page.getByLabel('Secret for DEPWIRE_API_KEY');
+  await select.selectOption('__new__');
+  await page.getByLabel('Value of DEPWIRE_API_KEY').fill('sk-test-value');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(select).toHaveValue(ids.secret);
+  await expect(page.getByLabel('Value of DEPWIRE_API_KEY')).toHaveCount(0);
+  expect(secretRequest).toMatchObject({ kind: 'mcp_env', label: 'depwire — DEPWIRE_API_KEY', value: 'sk-test-value' });
+
+  await page.getByTestId('personal-mcp-submit').click();
+  await expect.poll(() => createRequest).not.toBeNull();
+  expect(createRequest.secret_bindings).toEqual([{ env_name: 'DEPWIRE_API_KEY', secret_id: ids.secret }]);
+});
+
 test('keeps Marketplace and Docker under the advanced path', async ({ page }) => {
   await openConnections(page);
   await page.getByRole('button', { name: 'Add an MCP', exact: true }).click();

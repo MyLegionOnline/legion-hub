@@ -333,6 +333,19 @@ function BranchRow({ node, depth }) {
           </span>
         )}
 
+        {node.entity?.type === 'pipeline_run' && node.entity.state && (
+          <span
+            data-testid="git-pipeline-status"
+            className="text-[8px] px-1 py-0.5 rounded-full flex-shrink-0 ml-0.5"
+            style={{ color: 'var(--text-secondary)', background: 'var(--bg-hover)' }}
+            title={node.entity.state === 'waiting_review'
+              ? 'The pipeline run waits for its final review — merging approves it'
+              : `Pipeline run: ${node.entity.state.replace(/_/g, ' ')}`}
+          >
+            {node.entity.state.replace(/_/g, ' ')}
+          </span>
+        )}
+
         {node.ci_status && <CiBadge status={node.ci_status} />}
         {node.risk && <RiskBadge risk={node.risk} />}
 
@@ -591,6 +604,12 @@ export function BranchTree({ dense = true, onShowDiff, roomId, token, onRelease,
             : await fetch(`${API}/api/v1/rooms/${roomId}/goals/${node.entity?.id}/merge-branch`, {
                 method: 'POST', headers: auth,
               });
+        } else if (node.kind === 'pipeline' && node.entity?.id) {
+          // Approves a run waiting for its final review, or merges the branch
+          // a finished run (cancelled, failed, rejected) left behind.
+          res = await fetch(`${API}/api/v1/rooms/${roomId}/pipeline-runs/${node.entity.id}/merge-branch`, {
+            method: 'POST', headers: auth,
+          });
         } else {
           // other branch — POST /workspace/merge (routed to working_branch by Stage 0 fix)
           res = await fetch(`${API}/api/v1/rooms/${roomId}/workspace/merge`, {
@@ -619,7 +638,7 @@ export function BranchTree({ dense = true, onShowDiff, roomId, token, onRelease,
       } else if (res.ok) {
         invalidate();
       } else {
-        setErrors(e => ({ ...e, [node.name]: data.detail || `HTTP ${res.status}` }));
+        setErrors(e => ({ ...e, [node.name]: data.detail?.message || data.detail || `HTTP ${res.status}` }));
       }
     } catch (err) {
       setErrors(e => ({ ...e, [node.name]: err.message || 'Error' }));

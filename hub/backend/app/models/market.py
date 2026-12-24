@@ -178,6 +178,47 @@ class RoomMcpScopeAgent(SQLModel, table=True):
     )
 
 
+class RoomMcpAccess(SQLModel, table=True):
+    """Access mode of one room MCP server (internal design notes R1).
+
+    No row means ``ask`` — the behaviour before access modes existed, except
+    that a server's own questions (MCP elicitation) reach the person. Keyed
+    like :class:`RoomMcpScope`; unassigning the server removes the row
+    explicitly, so a re-bound server starts from ``ask`` again.
+    """
+
+    __tablename__ = "room_mcp_access"
+    __table_args__ = (
+        sa.CheckConstraint("mode IN ('ask', 'confirm', 'trusted')", name="ck_room_mcp_access_mode"),
+    )
+
+    room_id: UUID = Field(
+        sa_column=sa.Column(
+            sa.Uuid,
+            sa.ForeignKey("room.id", ondelete="CASCADE"),
+            primary_key=True,
+            nullable=False,
+        )
+    )
+    user_installed_item_id: UUID = Field(
+        sa_column=sa.Column(
+            sa.Uuid,
+            sa.ForeignKey("user_installed_item.id", ondelete="CASCADE"),
+            primary_key=True,
+            nullable=False,
+        )
+    )
+    mode: str = Field(default="ask", sa_column=sa.Column(sa.String(16), nullable=False, server_default="ask"))
+    updated_by: Optional[UUID] = Field(
+        default=None,
+        sa_column=sa.Column(sa.Uuid, sa.ForeignKey("user.id", ondelete="SET NULL"), nullable=True),
+    )
+    updated_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=sa.Column(sa.DateTime(timezone=True), nullable=False, server_default=sa.text("now()")),
+    )
+
+
 class AgentSkill(SQLModel, table=True):
     """Skills explicitly assigned to an agent."""
 

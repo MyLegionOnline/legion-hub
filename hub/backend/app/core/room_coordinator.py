@@ -49,6 +49,43 @@ def get_cm_agent_id(room: Room) -> UUID | None:
         return None
 
 
+async def direct_room_task_coordinator(
+    room: Room, task: Any, db: "AsyncSession"
+) -> UUID | None:
+    """The coordinator of a task an agent proposed in a direct room, else ``None``.
+
+    internal design notes, R4: a direct room has no
+    ChatMaster, so a task created from ``propose_task`` there is reviewed by
+    the room's only agent. Nothing is written to ``coordinator_config``: about
+    45 places read it, and a direct room must not start behaving like a group
+    one. The rule is deliberately narrow — direct room + ``agent_proposed``.
+    ``None`` also when the room no longer has exactly one agent.
+    """
+    from sqlalchemy import select
+
+    from app.models.room import RoomAgentLink
+    from app.models.task import TASK_ORIGIN_AGENT_PROPOSED
+
+    if getattr(task, "origin", None) != TASK_ORIGIN_AGENT_PROPOSED:
+        return None
+    room_type = getattr(getattr(room, "room_type", None), "value", getattr(room, "room_type", None))
+    if room_type != "direct":
+        return None
+    rows = (
+        await db.execute(select(RoomAgentLink.agent_id).where(RoomAgentLink.room_id == room.id))
+    ).all()
+    agent_ids = {row[0] for row in rows}
+    return next(iter(agent_ids)) if len(agent_ids) == 1 else None
+
+
+async def effective_task_coordinator(
+    room: Room, task: Any, db: "AsyncSession"
+) -> UUID | None:
+    """Who coordinates (reviews, merges) *task*: the R4 agent or the room's ChatMaster."""
+    direct = await direct_room_task_coordinator(room, task, db)
+    return direct if direct is not None else get_cm_agent_id(room)
+
+
 async def resolve_planner_llm_config(
     room: Room, db: "AsyncSession"
 ) -> "tuple[Agent | None, dict[str, Any]]":

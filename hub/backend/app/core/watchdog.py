@@ -40,6 +40,7 @@ import asyncio
 import logging
 import os
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -226,6 +227,8 @@ async def close_open_task_sessions(
     now: datetime | None = None,
     cancel_local: bool = False,
     include_dialogue: bool = False,
+    keep_local_run: bool = False,
+    exclude_session_id: Any = None,
 ) -> int:
     """Close every still-open proxy session of a task (both sides of the pair).
 
@@ -239,6 +242,10 @@ async def close_open_task_sessions(
     while that conversation kept running is how a cancelled task went on writing
     files. Only lifecycle stops (cancel/block/forced completion) pass it — a
     retry must not kill the user's conversation.
+
+    ``keep_local_run`` never cancels the local coroutine: the caller is running
+    inside it. ``exclude_session_id`` leaves that one session open (a dialogue
+    stopping the task it is linked to).
     """
     now = now or datetime.now(timezone.utc)
     sessions: list[Session] = list(
@@ -291,6 +298,8 @@ async def close_open_task_sessions(
                 sessions.append(peer)
                 seen.add(peer.id)
 
+    if exclude_session_id is not None:
+        sessions = [s for s in sessions if s.id != exclude_session_id]
     if not sessions:
         return 0
 
@@ -304,7 +313,9 @@ async def close_open_task_sessions(
         await flush_session_memory(session, db, reason=close_reason)
         await _emit_session_closed(session, close_reason, db)
 
-    if cancel_local or close_reason in {"retry", "cancelled", "timeout"}:
+    if not keep_local_run and (
+        cancel_local or close_reason in {"retry", "cancelled", "timeout"}
+    ):
         from app.core.task_runtime import cancel_local_proxy_task
 
         cancel_local_proxy_task(task_id)
@@ -847,6 +858,15 @@ async def run_watchdog_loop(engine) -> None:
                     await fire_due_triggers(db)
             except Exception:
                 logger.exception("watchdog: pipeline trigger cycle failed")
+            # Chain triggers (internal design notes
+            # E1): a finished run of A queues B's run before the engine pass.
+            try:
+                from app.core.pipelines.chain import fire_chain_triggers
+
+                async with async_session() as db:
+                    await fire_chain_triggers(db)
+            except Exception:
+                logger.exception("watchdog: pipeline chain trigger cycle failed")
             # Pipeline runs first (internal design notes E3): a
             # failed node with retries left is restarted before the skip pass
             # would skip its dependents.

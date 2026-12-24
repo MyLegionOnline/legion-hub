@@ -93,8 +93,15 @@ class TaskUpdateTool(Tool):
         # Advisory lock on room — same namespace as close_actions (last write wins)
         await resource_lock(ctx.db, ctx.room_id)
 
+        # populate_existing: a running agent's DB session keeps the task as it
+        # was when the run began. Judged by that copy, an agent whose task had
+        # been cancelled moved it from "in_progress" to waiting_review.
         task = (
-            await ctx.db.execute(select(Task).where(Task.id == task_id))
+            await ctx.db.execute(
+                select(Task)
+                .where(Task.id == task_id)
+                .execution_options(populate_existing=True)
+            )
         ).scalars().first()
         if task is None:
             return f"Error: task {task_id} not found."
@@ -102,6 +109,9 @@ class TaskUpdateTool(Tool):
             return "Error: task does not belong to this room."
 
         should_dispatch = False
+        stop_state: TaskState | None = None
+        # The executor (or its reviewing ChatMaster side) updating its own task.
+        own_run = ctx.task_id == task.id
 
         # Validate state transition.  A READY task must pass the same
         # dispatcher preflight used by the background runner before it can be
@@ -162,6 +172,12 @@ class TaskUpdateTool(Tool):
                         "if it has no live session."
                     )
             task.state = new_state
+            # An agent blocking its own task still has to finish its turn;
+            # anybody else blocking it means "stop working on this".
+            if new_state == TaskState.CANCELLED or (
+                new_state == TaskState.BLOCKED and not own_run
+            ):
+                stop_state = new_state
 
         if new_title is not None:
             task.title = new_title
@@ -211,10 +227,30 @@ class TaskUpdateTool(Tool):
                 task.id, outcome, ctx.session_id,
             )
 
-        return json.dumps(
-            {"task_id": str(task.id), "title": task.title, "state": task.state.value, "updated": True},
-            ensure_ascii=False,
-        )
+        result: dict[str, Any] = {
+            "task_id": str(task.id), "title": task.title,
+            "state": task.state.value, "updated": True,
+        }
+        if stop_state is not None:
+            from app.core.task_runtime import stop_task_execution
+
+            result["execution_stopped"] = await stop_task_execution(
+                task, stop_state.value, ctx.db,
+                close_reason="cancelled" if stop_state == TaskState.CANCELLED else "error",
+                own_run=own_run,
+                exclude_session_id=None if own_run else ctx.session_id,
+            )
+            if result["execution_stopped"]:
+                result["note"] = (
+                    "The run was stopped, not rolled back: files, containers and remote "
+                    "hosts stay as the agent left them. Do not say they are untouched."
+                )
+            if stop_state == TaskState.CANCELLED and task.goal_id:
+                from app.core.goal_progress import maybe_complete_goal
+
+                await maybe_complete_goal(task.goal_id, ctx.room_id, ctx.db)
+
+        return json.dumps(result, ensure_ascii=False)
 
 
 REGISTRY.register(TaskUpdateTool())

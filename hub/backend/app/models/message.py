@@ -114,6 +114,13 @@ class PersistedEventType(str, Enum):
     TASK_CHANGE_APPLIED = "TASK_CHANGE_APPLIED"
     TASK_CHANGE_REJECTED = "TASK_CHANGE_REJECTED"
     TASK_CHANGE_CONFLICT = "TASK_CHANGE_CONFLICT"
+    # internal design notes: an agent proposed a separate
+    # task (propose_task); the card is drawn from event_metadata
+    # (kind="task_proposal").
+    TASK_PROPOSED = "TASK_PROPOSED"
+    # The user approved or rejected a proposal card (E2); metadata carries
+    # proposal_id, status and, for an approval, task_id and dispatch result.
+    TASK_PROPOSAL_DECIDED = "TASK_PROPOSAL_DECIDED"
     # internal design notes, stage 3: a checkpoint task (checkpoint_kind
     # set, WAITING_APPROVAL) has become actionable — the conveyor is parked
     # until the human resolves it via POST .../checkpoint/resolve. The card is
@@ -171,6 +178,8 @@ TASK_CHANGE_PROPOSED = PersistedEventType.TASK_CHANGE_PROPOSED
 TASK_CHANGE_APPLIED = PersistedEventType.TASK_CHANGE_APPLIED
 TASK_CHANGE_REJECTED = PersistedEventType.TASK_CHANGE_REJECTED
 TASK_CHANGE_CONFLICT = PersistedEventType.TASK_CHANGE_CONFLICT
+TASK_PROPOSED = PersistedEventType.TASK_PROPOSED
+TASK_PROPOSAL_DECIDED = PersistedEventType.TASK_PROPOSAL_DECIDED
 CHECKPOINT_REQUEST = PersistedEventType.CHECKPOINT_REQUEST
 CHECKPOINT_RESOLVED = PersistedEventType.CHECKPOINT_RESOLVED
 

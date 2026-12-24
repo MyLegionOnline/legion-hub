@@ -126,6 +126,62 @@ async def request_task_stop(
     )
 
 
+async def stop_task_execution(
+    task: Any,
+    reason: str,
+    db: AsyncSession,
+    *,
+    close_reason: str = "cancelled",
+    own_run: bool = False,
+    exclude_session_id: Any = None,
+) -> bool:
+    """End whatever is executing *task* after an agent-side lifecycle change.
+
+    Writing ``task.state`` alone only repaints the card: the executor keeps
+    working, and later overwrites the state from its own copy of the row. The
+    REST board stops the run itself; this is the same stop for ChatMaster's
+    ``task_update`` and the ``tasks_cancel`` close action. Commits, so the
+    fence is visible to the running loop before its sessions are closed.
+
+    ``own_run``: the caller is the run being stopped. It is fenced but its
+    coroutine is not cancelled under the tool call; it ends at the next
+    model/tool boundary. ``exclude_session_id`` keeps the calling dialogue
+    open. Returns whether a live run or session was stopped.
+    """
+    from app.core.events import emit_event
+    from app.core.watchdog import close_open_task_sessions
+
+    was_running = task.runtime_state in {RUNTIME_RUNNING, RUNTIME_STOP_REQUESTED}
+    task.auto_retry_at = None
+    task.queued_at = None
+    task.queued_dispatch = None
+    db.add(task)
+    if was_running:
+        await fence_task_runtime(task, reason, db)
+    await db.commit()
+    closed = await close_open_task_sessions(
+        task.id, close_reason, db,
+        cancel_local=not own_run,
+        include_dialogue=True,
+        keep_local_run=own_run,
+        exclude_session_id=exclude_session_id,
+    )
+    if was_running and not own_run:
+        cancel_local_proxy_task(task.id)
+    await db.commit()
+    if not was_running and not closed:
+        return False
+    await emit_event(
+        room_id=task.room_id,
+        event_type="TASK_RUNTIME_STOP_REQUESTED",
+        content=f"Stopping execution of task '{task.title}' was requested (reason: {reason}).",
+        db=db,
+        task_id=task.id,
+        metadata={"task_id": str(task.id), "reason": reason, "sessions_closed": closed},
+    )
+    return True
+
+
 async def is_run_current(
     task_id: Any,
     run_id: str | None,

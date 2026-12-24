@@ -68,7 +68,7 @@ async def test_schedule_proposal_create_change_dismiss(db, client):  # noqa: F81
     await _set_zone(db, ctx.room_id, "Europe/Moscow")
 
     text_out = await _tool("pipeline_triggers", ctx, pipeline="Ship")
-    assert "no schedules or webhooks" in text_out
+    assert "no schedules, webhooks or chain triggers" in text_out
     assert "the person's time zone Europe/Moscow" in text_out
 
     # Checked like the tab: cron, input, webhook-only fields.

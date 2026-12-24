@@ -2,7 +2,7 @@
  * (internal design notes E6, R22).
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Loader2, Play, RotateCcw, Square, ChevronDown, ChevronUp, X, Clock, Webhook } from 'lucide-react';
+import { Loader2, Play, RotateCcw, Square, ChevronDown, ChevronUp, X, Clock, Webhook, Link2 } from 'lucide-react';
 import { pipelinesRequest, responseErrors } from '../api/pipelines';
 import { pt } from '../lib/pipelinesI18n';
 import {
@@ -144,6 +144,11 @@ export function RunList({ room, token, pipeline, refreshTick, onOpen }) {
           <span style={{ color: 'var(--text-secondary)' }}>{when(run.queued_at)}</span>
           {run.trigger_type === 'cron' && <span style={{ color: 'var(--text-muted)' }} className="text-[10px] inline-flex items-center gap-0.5"><Clock size={10} /> {pt('scheduledRun')}</span>}
           {run.trigger_type === 'webhook' && <span style={{ color: 'var(--text-muted)' }} className="text-[10px] inline-flex items-center gap-0.5"><Webhook size={10} /> {pt('webhookRun')}</span>}
+          {run.source && (
+            <span style={{ color: 'var(--text-muted)' }} className="text-[10px] inline-flex items-center gap-0.5" data-testid="pipeline-run-source">
+              <Link2 size={10} /> {pt('chainRunAfter', { name: run.source.pipeline_name || pt('chainSourceGone') })}
+            </span>
+          )}
           {run.version != null && <span style={{ color: 'var(--text-muted)' }}>{pt('version', { n: run.version })}</span>}
           <span className="flex-1" />
           {run.report?.cost?.usd != null && <span style={{ color: 'var(--text-muted)' }}>{formatCost(run.report.cost.usd)}</span>}
@@ -195,7 +200,29 @@ function TaskRow({ task }) {
   );
 }
 
-export function RunDetail({ room, token, pipeline, runId, refreshTick, onBack, onRunAgain }) {
+/** "after Site check · run 1a2b3c4d (succeeded)": the run whose end started this one. */
+function RunSource({ source, onOpenPipeline }) {
+  const runId = source.run_id ? String(source.run_id) : null;
+  const canOpen = Boolean(onOpenPipeline && source.pipeline_id && source.pipeline_name);
+  return (
+    <p className="text-[11px] flex items-center gap-1 flex-wrap" style={{ color: 'var(--text-muted)' }} data-testid="pipeline-run-detail-source">
+      <Link2 size={11} /> {pt('chainRunAfter', { name: source.pipeline_name || pt('chainSourceGone') })}
+      {runId && (
+        <>
+          {' · '}
+          {canOpen ? (
+            <button type="button" className="underline font-mono" style={{ color: 'var(--accent)' }}
+              onClick={() => onOpenPipeline(source.pipeline_id, runId)}>{pt('chainRunRef', { id: runId.slice(0, 8) })}</button>
+          ) : <span className="font-mono">{pt('chainRunRef', { id: runId.slice(0, 8) })}</span>}
+        </>
+      )}
+      {source.status && <span>({pt(`status_${source.status}`)})</span>}
+      {source.depth > 1 && <span>· {pt('chainDepth', { n: source.depth })}</span>}
+    </p>
+  );
+}
+
+export function RunDetail({ room, token, pipeline, runId, refreshTick, onBack, onRunAgain, onOpenPipeline }) {
   const [run, setRun] = useState(null);
   const [spec, setSpec] = useState(null);
   const [error, setError] = useState(null);
@@ -245,7 +272,7 @@ export function RunDetail({ room, token, pipeline, runId, refreshTick, onBack, o
   const facts = [
     run.started_at ? `${pt('duration')}: ${formatDuration(runDurationSeconds(run))}` : null,
     report?.cost?.usd != null ? `${pt('cost')}: ${formatCost(report.cost.usd)}` : null,
-    run.trigger_type ? `${pt('trigger')}: ${run.trigger_type}` : null,
+    run.trigger_type && !run.source ? `${pt('trigger')}: ${run.trigger_type}` : null,
     run.run_branch ? `${pt('branch')}: ${run.run_branch}` : null,
   ].filter(Boolean);
   const openTab = (tab) => window.dispatchEvent(new CustomEvent(OPEN_ROOM_TAB_EVENT, { detail: { tab } }));
@@ -272,6 +299,7 @@ export function RunDetail({ room, token, pipeline, runId, refreshTick, onBack, o
         </button>
       </div>
       {facts.length > 0 && <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>{facts.join(' · ')}</p>}
+      {run.source && <RunSource source={run.source} onOpenPipeline={onOpenPipeline} />}
       {run.status === 'waiting_review' && <p className="text-xs" style={{ color: '#a78bfa' }}>{pt('reviewPending')}</p>}
       {run.error && <p className="text-xs" style={{ color: '#f87171' }}>{pt('runError')}: {run.error}</p>}
       {error && <p className="text-xs" style={{ color: '#f87171' }}>{error}</p>}

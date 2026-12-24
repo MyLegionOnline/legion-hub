@@ -39,7 +39,7 @@ import secrets as pysecrets
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -130,15 +130,21 @@ def _scalar(value: Any) -> bool:
     return value is None or isinstance(value, (str, int, float, bool))
 
 
-def normalize_config(raw: Mapping[str, Any]) -> dict:
-    """The webhook part of a trigger's ``config``; raises :class:`WebhookConfigError`."""
-    errors: list[str] = []
-    auth = raw.get("auth") or AUTH_HMAC
-    if auth not in AUTH_MODES:
-        errors.append(f"auth: one of {', '.join(AUTH_MODES)}")
+PathCheck = Callable[[Any, str, bool], Optional[str]]
 
+
+def _webhook_path_error(path: Any, where: str, whole: bool) -> Optional[str]:
+    return _path_error(path, where, whole=whole)
+
+
+def normalize_filters(raw: Any, errors: list[str], path_error: PathCheck = _webhook_path_error) -> list[dict]:
+    """``filters`` of a trigger config; problems are appended to *errors*.
+
+    Shared with the chain trigger (core/pipelines/chain.py), which checks
+    its paths with its own *path_error*.
+    """
     filters_out: list[dict] = []
-    filters = raw.get("filters") or []
+    filters = raw or []
     if not isinstance(filters, list):
         errors.append("filters: a list of conditions")
         filters = []
@@ -150,7 +156,7 @@ def normalize_config(raw: Mapping[str, Any]) -> dict:
             errors.append(f"{where}: an object {{path, op, value}}")
             continue
         path = cond.get("path")
-        err = _path_error(path, where, whole=False)
+        err = path_error(path, where, False)
         if err:
             errors.append(err)
             continue
@@ -182,11 +188,16 @@ def normalize_config(raw: Mapping[str, Any]) -> dict:
                 errors.append(f"{where}: the pattern does not compile ({exc})")
                 continue
         filters_out.append({"path": path.strip(), "op": op, "value": value})
+    return filters_out
 
+
+def normalize_input_map(raw: Any, errors: list[str], path_error: PathCheck = _webhook_path_error,
+                        *, source: str = "payload") -> dict[str, str]:
+    """``input_map`` (run input field → path) of a trigger config."""
     input_map_out: dict[str, str] = {}
-    input_map = raw.get("input_map") or {}
+    input_map = raw or {}
     if not isinstance(input_map, Mapping):
-        errors.append("input_map: an object, run input field → payload path")
+        errors.append(f"input_map: an object, run input field → {source} path")
         input_map = {}
     if len(input_map) > MAX_INPUT_MAP:
         errors.append(f"input_map: at most {MAX_INPUT_MAP} fields")
@@ -194,11 +205,37 @@ def normalize_config(raw: Mapping[str, Any]) -> dict:
         if not isinstance(key, str) or not _KEY_RE.match(key):
             errors.append(f"input_map: '{key}' is not a field name")
             continue
-        err = _path_error(path, f"input_map.{key}")
+        err = path_error(path, f"input_map.{key}", True)
         if err:
             errors.append(err)
             continue
         input_map_out[key] = path.strip()
+    return input_map_out
+
+
+def normalize_max_runs(raw: Any, errors: list[str], default: int = DEFAULT_MAX_RUNS_PER_HOUR) -> int:
+    limit = default if raw is None else raw
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_RUNS_PER_HOUR:
+        errors.append(f"max_runs_per_hour: a whole number from 1 to {MAX_RUNS_PER_HOUR}")
+    return limit
+
+
+def normalize_static_input(raw: Any, input_map: dict, errors: list[str]) -> Any:
+    static_input = {} if raw is None else raw
+    if input_map and not isinstance(static_input, Mapping):
+        errors.append("input: must be an object when input_map adds fields to it")
+    return static_input
+
+
+def normalize_config(raw: Mapping[str, Any]) -> dict:
+    """The webhook part of a trigger's ``config``; raises :class:`WebhookConfigError`."""
+    errors: list[str] = []
+    auth = raw.get("auth") or AUTH_HMAC
+    if auth not in AUTH_MODES:
+        errors.append(f"auth: one of {', '.join(AUTH_MODES)}")
+
+    filters_out = normalize_filters(raw.get("filters"), errors)
+    input_map_out = normalize_input_map(raw.get("input_map"), errors)
 
     idem = raw.get("idempotency_path")
     idem_out: Optional[str] = None
@@ -209,16 +246,8 @@ def normalize_config(raw: Mapping[str, Any]) -> dict:
         else:
             idem_out = idem.strip()
 
-    limit = raw.get("max_runs_per_hour")
-    if limit is None:
-        limit = DEFAULT_MAX_RUNS_PER_HOUR
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_RUNS_PER_HOUR:
-        errors.append(f"max_runs_per_hour: a whole number from 1 to {MAX_RUNS_PER_HOUR}")
-
-    static_input = raw.get("input")
-    static_input = {} if static_input is None else static_input
-    if input_map_out and not isinstance(static_input, Mapping):
-        errors.append("input: must be an object when input_map adds fields to it")
+    limit = normalize_max_runs(raw.get("max_runs_per_hour"), errors)
+    static_input = normalize_static_input(raw.get("input"), input_map_out, errors)
 
     if errors:
         raise WebhookConfigError(errors)

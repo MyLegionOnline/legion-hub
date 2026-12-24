@@ -1,15 +1,33 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import hashlib
+import logging
 import re
 from datetime import date
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import httpx
 from fastapi import HTTPException
 
 from app import config
+from app.elicitation import (
+    ACTIONS as _ELICITATION_ACTIONS,
+    ELICITATION_CAPABILITIES,
+    ELICITATION_PROTOCOL_VERSION,
+    ElicitationSchemaError,
+    SseParser,
+    validate_request_params,
+)
+
+logger = logging.getLogger("mcp_gateway.mcp_client")
+
+#: Asks the Hub a server's question: ``(message, requestedSchema)`` →
+#: ``{"action": "accept"|"decline"|"cancel", "content": {...}}``.
+ElicitationHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
+#: Told about a question the Gateway declined itself (a form it cannot relay).
+ElicitationNotice = Callable[[dict[str, Any]], None]
 
 
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,255}$")
@@ -163,6 +181,21 @@ def _decode_response(response: httpx.Response) -> dict[str, Any] | list[Any]:
     raise _mcp_error("mcp_bad_response", "MCP returned an invalid JSON response", reached_upstream=True)
 
 
+def _raise_for_call_status(response: httpx.Response) -> None:
+    """HTTP status of the request after the handshake: it reached the server."""
+    if response.status_code in {401, 403}:
+        raise _auth_error(response, reached_upstream=True)
+    if 300 <= response.status_code < 400:
+        raise _mcp_error("mcp_http_error", "MCP server returned an HTTP error", reached_upstream=True)
+    if response.status_code >= 400:
+        raise _mcp_error("mcp_http_error", "MCP server returned an HTTP error", reached_upstream=True)
+
+
+async def _read_capped(response: httpx.Response) -> None:
+    """Read a streamed JSON body; ``_decode_response`` enforces the size cap."""
+    await response.aread()
+
+
 def _raise_for_rpc_error(result: dict[str, Any] | list[Any], *, phase: str = "call") -> None:
     """Turn a JSON-RPC ``error`` object into the matching structured code.
 
@@ -272,6 +305,35 @@ def normalize_tools(tools: Any) -> list[dict[str, Any]]:
     return normalized
 
 
+#: MCP tool annotation hints the Hub reads (internal design notes
+#: R3/R4). Booleans only; anything else a server sends is dropped. They travel
+#: next to the tool list, never inside it, so they are not part of the
+#: fingerprint and a changed hint does not ask for a recheck.
+ANNOTATION_HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+
+
+def extract_annotations(tools: Any) -> dict[str, dict[str, bool]]:
+    """``{tool name: {hint: bool}}`` from a raw ``tools/list`` result.
+
+    Never raises: a malformed entry just has no annotations (the Hub then
+    treats the tool as risky, fail closed).
+    """
+    out: dict[str, dict[str, bool]] = {}
+    if not isinstance(tools, list):
+        return out
+    for tool in tools[:_MAX_TOOLS]:
+        if not isinstance(tool, dict):
+            continue
+        name = tool.get("name")
+        raw = tool.get("annotations")
+        if not isinstance(name, str) or not _TOOL_NAME.fullmatch(name) or not isinstance(raw, dict):
+            continue
+        hints = {key: raw[key] for key in ANNOTATION_HINTS if isinstance(raw.get(key), bool)}
+        if hints:
+            out[name] = hints
+    return out
+
+
 def tools_fingerprint(tools: list[dict[str, Any]]) -> str:
     canonical = json.dumps(tools, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return f"sha256:{hashlib.sha256(canonical).hexdigest()}"
@@ -288,6 +350,8 @@ class McpHttpClient:
         self.endpoint = endpoint.rstrip("/")
         self.token = token
         self.timeout_sec = timeout_sec or config.REQUEST_TIMEOUT_SEC
+        #: Annotation hints of the last ``tools()`` listing (outside the tools).
+        self.last_annotations: dict[str, dict[str, bool]] = {}
 
     async def request(self, method: str, params: dict[str, Any] | None = None, *, meta: dict[str, str] | None = None) -> dict[str, Any] | list[Any]:
         request_params = dict(params or {})
@@ -314,15 +378,33 @@ class McpHttpClient:
         _raise_for_rpc_error(result)
         return result
 
-    async def _session_request(self, method: str, params: dict[str, Any] | None = None, *, meta: dict[str, str] | None = None) -> dict[str, Any] | list[Any]:
-        """Initialize a streamable-HTTP MCP session, then issue one request."""
+    async def _session_request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        meta: dict[str, str] | None = None,
+        on_elicitation: ElicitationHandler | None = None,
+        on_notice: ElicitationNotice | None = None,
+        elicitation_timeout_sec: float | None = None,
+    ) -> dict[str, Any] | list[Any]:
+        """Initialize a streamable-HTTP MCP session, then issue one request.
+
+        With ``on_elicitation`` the session declares form elicitation and the
+        request's SSE stream is read message by message, so a server can ask
+        the person a question in the middle of the call
+        (internal design notes E1). Without it the call is
+        exactly what it always was: no capabilities, protocol 2025-03-26.
+        """
+        elicit = on_elicitation is not None
+        client_version = ELICITATION_PROTOCOL_VERSION if elicit else _CLIENT_PROTOCOL_VERSION
         init_payload = {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
+                "protocolVersion": client_version,
+                "capabilities": dict(ELICITATION_CAPABILITIES) if elicit else {},
                 "clientInfo": {"name": "legion-mcp-gateway", "version": "0.1.0"},
             },
         }
@@ -340,7 +422,7 @@ class McpHttpClient:
                     json=init_payload,
                     headers=_mcp_headers(
                         self.token,
-                        _protocol_headers(_CLIENT_PROTOCOL_VERSION),
+                        _protocol_headers(client_version),
                     ),
                 )
                 if init_response.status_code >= 400:
@@ -369,7 +451,7 @@ class McpHttpClient:
                         "mcp_protocol_error", "MCP initialize response is invalid", reached_upstream=True
                     )
                 negotiated_version = init_result["result"].get(
-                    "protocolVersion", _CLIENT_PROTOCOL_VERSION
+                    "protocolVersion", client_version
                 )
                 if not isinstance(negotiated_version, str) or not negotiated_version:
                     raise _mcp_error(
@@ -394,28 +476,193 @@ class McpHttpClient:
                             "MCP server returned an HTTP error",
                             reached_upstream=True,
                         )
-                response = await client.post(self.endpoint, json=payload, headers=headers)
+                if elicit:
+                    result = await self._streamed_request(
+                        client,
+                        headers,
+                        payload,
+                        on_elicitation=on_elicitation,
+                        on_notice=on_notice,
+                        elicitation_timeout_sec=elicitation_timeout_sec or config.MCP_ELICITATION_TIMEOUT_SEC,
+                    )
+                else:
+                    response = await client.post(self.endpoint, json=payload, headers=headers)
+                    _raise_for_call_status(response)
+                    result = _decode_response(response)
         except httpx.RequestError as exc:
             raise _mcp_error("mcp_unreachable", "MCP server is unavailable", reached_upstream=False) from exc
-        if response.status_code in {401, 403}:
-            raise _auth_error(response, reached_upstream=True)
-        if 300 <= response.status_code < 400:
-            raise _mcp_error("mcp_http_error", "MCP server returned an HTTP error", reached_upstream=True)
-        if response.status_code >= 400:
-            raise _mcp_error(
-                "mcp_http_error", "MCP server returned an HTTP error", reached_upstream=True
-            )
-        result = _decode_response(response)
         _raise_for_rpc_error(result, phase="handshake" if method == "tools/list" else "call")
         return result
+
+    async def _streamed_request(
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        *,
+        on_elicitation: ElicitationHandler,
+        on_notice: ElicitationNotice | None,
+        elicitation_timeout_sec: float,
+    ) -> dict[str, Any] | list[Any]:
+        """Send ``payload`` and read its answer, relaying the server's requests.
+
+        A JSON body is the result as before. An SSE body is read event by
+        event: ``elicitation/create`` goes to ``on_elicitation`` and its answer
+        back to the server as a JSON-RPC response in the same session;
+        ``ping`` is answered; any other server request gets ``-32601`` (plan
+        O4); notifications are skipped; the response carrying our id ends it.
+        httpx's read timeout counts only while reading, so the wait for the
+        person (bounded by ``elicitation_timeout_sec``) does not trip it.
+        """
+        request_id = payload["id"]
+        async with client.stream("POST", self.endpoint, json=payload, headers=headers) as response:
+            if response.status_code >= 300:
+                await response.aread()
+                _raise_for_call_status(response)
+            content_type = response.headers.get("content-type", "")
+            if not content_type.lower().startswith("text/event-stream"):
+                await _read_capped(response)
+                return _decode_response(response)
+
+            parser = SseParser()
+            received = 0
+            async for line in response.aiter_lines():
+                received += len(line.encode("utf-8")) + 1
+                if received > config.MAX_RESPONSE_BYTES:
+                    raise _mcp_error(
+                        "mcp_bad_response",
+                        "MCP response exceeds the configured size limit",
+                        reached_upstream=True,
+                    )
+                message = parser.feed_line(line)
+                if message is None:
+                    continue
+                final = await self._handle_stream_message(
+                    client, headers, message, request_id,
+                    on_elicitation=on_elicitation, on_notice=on_notice,
+                    elicitation_timeout_sec=elicitation_timeout_sec,
+                )
+                if final is not None:
+                    return final
+            message = parser.flush()
+            if message is not None:
+                final = await self._handle_stream_message(
+                    client, headers, message, request_id,
+                    on_elicitation=on_elicitation, on_notice=on_notice,
+                    elicitation_timeout_sec=elicitation_timeout_sec,
+                )
+                if final is not None:
+                    return final
+        raise _mcp_error("mcp_bad_response", "MCP stream ended without a result", reached_upstream=True)
+
+    async def _handle_stream_message(
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        message: Any,
+        request_id: Any,
+        *,
+        on_elicitation: ElicitationHandler,
+        on_notice: ElicitationNotice | None,
+        elicitation_timeout_sec: float,
+    ) -> dict[str, Any] | None:
+        if isinstance(message, list):
+            for item in message:
+                final = await self._handle_stream_message(
+                    client, headers, item, request_id,
+                    on_elicitation=on_elicitation, on_notice=on_notice,
+                    elicitation_timeout_sec=elicitation_timeout_sec,
+                )
+                if final is not None:
+                    return final
+            return None
+        if not isinstance(message, dict):
+            return None
+        method = message.get("method")
+        if method is None:
+            if message.get("id") == request_id and ("result" in message or "error" in message):
+                return message
+            return None
+        if "id" not in message or message["id"] is None:
+            return None  # a notification: progress, logging, list_changed …
+        server_request_id = message["id"]
+        if method == "elicitation/create":
+            reply = {"jsonrpc": "2.0", "id": server_request_id,
+                     "result": await self._answer_elicitation(
+                         message.get("params"), on_elicitation, on_notice, elicitation_timeout_sec)}
+        elif method == "ping":
+            reply = {"jsonrpc": "2.0", "id": server_request_id, "result": {}}
+        else:
+            reply = {"jsonrpc": "2.0", "id": server_request_id,
+                     "error": {"code": -32601, "message": "Method not found"}}
+        await self._send_reply(client, headers, reply)
+        return None
+
+    async def _answer_elicitation(
+        self,
+        params: Any,
+        on_elicitation: ElicitationHandler,
+        on_notice: ElicitationNotice | None,
+        timeout_sec: float,
+    ) -> dict[str, Any]:
+        try:
+            question, schema = validate_request_params(params)
+        except ElicitationSchemaError as exc:
+            if on_notice is not None:
+                on_notice({"reason": "unsupported_schema", "message": str(exc)})
+            return {"action": "decline"}
+        try:
+            answer = await asyncio.wait_for(on_elicitation(question, schema), timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            if on_notice is not None:
+                on_notice({"reason": "timeout", "message": "no answer in time"})
+            return {"action": "cancel"}
+        action = answer.get("action") if isinstance(answer, dict) else None
+        if action not in _ELICITATION_ACTIONS:
+            return {"action": "cancel"}
+        if action != "accept":
+            return {"action": action}
+        content = answer.get("content")
+        return {"action": "accept", "content": content if isinstance(content, dict) else {}}
+
+    async def _send_reply(self, client: httpx.AsyncClient, headers: dict[str, str], reply: dict[str, Any]) -> None:
+        """POST our JSON-RPC response; a failure is logged, the stream goes on
+        (the server decides what an unanswered question means)."""
+        try:
+            response = await client.post(self.endpoint, json=reply, headers=headers)
+        except httpx.RequestError as exc:
+            logger.warning("mcp elicitation reply failed: %s", type(exc).__name__)
+            return
+        if response.status_code >= 400:
+            logger.warning("mcp elicitation reply refused: HTTP %s", response.status_code)
 
     async def tools(self) -> list[dict[str, Any]]:
         result = await self._session_request("tools/list")
         if not isinstance(result, dict) or not isinstance(result.get("result"), dict):
             raise _mcp_error("mcp_bad_response", "MCP tools response is invalid", reached_upstream=True)
         raw_tools = result["result"].get("tools")
-        return normalize_tools(raw_tools)
+        normalized = normalize_tools(raw_tools)
+        self.last_annotations = extract_annotations(raw_tools)
+        return normalized
 
-    async def call(self, tool: str, arguments: dict[str, Any], *, meta: dict[str, str] | None = None) -> dict[str, Any] | list[Any]:
+    async def call(
+        self,
+        tool: str,
+        arguments: dict[str, Any],
+        *,
+        meta: dict[str, str] | None = None,
+        on_elicitation: ElicitationHandler | None = None,
+        on_notice: ElicitationNotice | None = None,
+        elicitation_timeout_sec: float | None = None,
+    ) -> dict[str, Any] | list[Any]:
         params: dict[str, Any] = {"name": tool, "arguments": arguments}
-        return await self._session_request("tools/call", params, meta=meta)
+        if on_elicitation is None:
+            return await self._session_request("tools/call", params, meta=meta)
+        return await self._session_request(
+            "tools/call",
+            params,
+            meta=meta,
+            on_elicitation=on_elicitation,
+            on_notice=on_notice,
+            elicitation_timeout_sec=elicitation_timeout_sec,
+        )

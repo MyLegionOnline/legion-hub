@@ -14,7 +14,7 @@ import logging
 import os
 import posixpath
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dc_field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -32,6 +32,7 @@ from app.models.market import RoomMcpScope, RoomMcpScopeAgent, RoomMcpServer, Us
 from app.models.personal_mcp import PersonalMcpRuntime
 from app.models.room import Room, RoomUserLink
 from app.core.personal_mcp import record_event, transition_runtime
+from app.core.mcp_access import sanitize_tool_annotations
 from app.core.personal_mcp_host import tool_fingerprint
 from app.core.metrics import (
     record_mcp_credits_denied,
@@ -234,6 +235,23 @@ def _policy_applies(binding: "McpToolBinding") -> bool:
     keep the policy from breaking them.
     """
     return _is_vps_binding(binding) or binding.managed_stdio
+
+
+def mcp_access_prompt_hint(bindings: Any) -> str:
+    """The ``[MCP access]`` prompt lines when *bindings* reach a mode-governed server.
+
+    internal design notes E6: only servers the room access
+    mode applies to (not VPS / ``managed_stdio`` policy, not vision) can pause a
+    call for a confirmation or a server question, so only they get the hint.
+    """
+
+    values = bindings.values() if isinstance(bindings, dict) else (bindings or ())
+    for binding in values:
+        if not _policy_applies(binding) and _vision_tool_spec(binding) is None:
+            from app.core.mcp_access import prompt_hint
+
+            return prompt_hint()
+    return ""
 
 
 def _vision_agent_schema(schema: Any, spec: VisionToolSpec | None = None) -> dict[str, Any]:
@@ -513,6 +531,11 @@ class McpToolBinding:
     managed_stdio: bool = False
     expected_fingerprint: str | None = None
     correlation_id: str | None = None
+    #: MCP annotation hints of this tool (``readOnlyHint`` …), ``None`` when the
+    #: server sent none — :func:`app.core.mcp_access.is_risky_tool` then treats
+    #: the tool as risky. Not part of equality/hash: hints never change which
+    #: tool a binding names (internal design notes R4).
+    annotations: dict[str, bool] | None = dc_field(default=None, compare=False, hash=False)
 
 
 @dataclass(frozen=True)
@@ -1001,7 +1024,13 @@ async def _gateway_post(
     extra_headers: dict[str, str] | None = None,
     timeout: float | None = None,
     legion_key: str | None = None,
+    on_elicitation: Any = None,
 ) -> Any:
+    if on_elicitation is not None:
+        return await _gateway_post_streamed(
+            path, user_id, room_id, payload,
+            extra_headers=extra_headers, timeout=timeout, legion_key=legion_key, handler=on_elicitation,
+        )
     async with httpx.AsyncClient(timeout=timeout or MCP_GATEWAY_TIMEOUT) as client:
         response = await client.post(
             f"{_gateway_base(legion_key)}{path}",
@@ -1010,6 +1039,93 @@ async def _gateway_post(
         )
     response.raise_for_status()
     return response.json()
+
+
+#: A streamed call reads at least this long between frames: the Gateway sends
+#: a heartbeat every ``MCP_GATEWAY_STREAM_HEARTBEAT_SEC`` (15) while it waits.
+MCP_STREAM_MIN_READ_TIMEOUT = float(os.getenv("MCP_GATEWAY_STREAM_READ_TIMEOUT_SEC", "60"))
+
+
+async def _gateway_post_streamed(
+    path: str,
+    user_id: UUID,
+    room_id: UUID,
+    payload: dict[str, Any],
+    *,
+    extra_headers: dict[str, str] | None,
+    timeout: float | None,
+    legion_key: str | None,
+    handler: Any,
+) -> Any:
+    """``/v1/execute`` with ``stream: true`` (internal design notes E3).
+
+    Reads the Gateway's NDJSON frames: an ``elicitation`` is answered by
+    *handler* (``mcp_access_runtime.ElicitationHandler``) and posted back to
+    ``/v1/execute/{call_id}/elicitations/{id}``; ``elicitation_declined`` is
+    reported to it; ``result`` is returned like a plain call's body; ``error``
+    is raised as the same ``httpx.HTTPStatusError`` a plain call raises, so the
+    caller's billing and error handling stay one path. A Gateway that does not
+    stream (older, or a self-hosted Hub's upstream) answers JSON — used as is.
+    """
+    url = f"{_gateway_base(legion_key)}{path}"
+    headers = _request_headers(user_id, room_id, extra_headers, legion_key)
+    read_timeout = max(timeout or MCP_GATEWAY_TIMEOUT, MCP_STREAM_MIN_READ_TIMEOUT)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(read_timeout, connect=10.0)) as client:
+        async with client.stream("POST", url, json={**payload, "stream": True}, headers=headers) as response:
+            if response.status_code >= 400:
+                await response.aread()
+                response.raise_for_status()
+            if "ndjson" not in response.headers.get("content-type", ""):
+                await response.aread()
+                return response.json()
+            async for line in response.aiter_lines():
+                if not line.strip():
+                    continue
+                try:
+                    frame = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                kind = frame.get("type")
+                if kind == "result":
+                    return frame.get("result")
+                if kind == "error":
+                    status_code = frame.get("status_code")
+                    if not isinstance(status_code, int) or status_code < 400:
+                        status_code = 502
+                    error_response = httpx.Response(
+                        status_code, json={"detail": frame.get("detail")}, request=response.request,
+                    )
+                    raise httpx.HTTPStatusError(
+                        f"MCP Gateway call failed with status {status_code}",
+                        request=response.request,
+                        response=error_response,
+                    )
+                if kind == "elicitation_declined":
+                    await handler.gateway_declined(frame)
+                elif kind == "elicitation":
+                    answer = await handler.ask(frame.get("message"), frame.get("requestedSchema"))
+                    call_id = str(frame.get("call_id") or "")
+                    elicitation_id = str(frame.get("elicitation_id") or "")
+                    try:
+                        answered = await client.post(
+                            f"{_gateway_base(legion_key)}{path}/{call_id}/elicitations/{elicitation_id}",
+                            json=answer,
+                            headers=headers,
+                            timeout=MCP_GATEWAY_TIMEOUT,
+                        )
+                        if answered.status_code >= 400:
+                            # 404: the Gateway stopped waiting (its timeout) —
+                            # the stream tells the rest.
+                            logger.info(
+                                "MCP Gateway refused an elicitation answer with status %s",
+                                answered.status_code,
+                            )
+                    except httpx.HTTPError:
+                        logger.warning("MCP Gateway elicitation answer failed", exc_info=True)
+                # heartbeat and unknown frames: keep reading
+    raise httpx.RemoteProtocolError("MCP Gateway stream ended without a result")
 
 
 #: In-process dedup for the "tools hidden for credits" room notice — keyed by
@@ -1226,6 +1342,7 @@ async def room_mcp_tools(
                     item.id,
                 )
                 continue
+        tool_annotations: dict[str, dict[str, bool]] = {}
         if http_link:
             raw_tools = [
                 tool.model_dump(by_alias=True)
@@ -1233,6 +1350,9 @@ async def room_mcp_tools(
                 else dict(tool)
                 for tool in (snapshot_status.tools if snapshot_status is not None else [])
             ]
+            tool_annotations = sanitize_tool_annotations(
+                getattr(snapshot_status, "tool_annotations", None)
+            )
         else:
             legion_key: str | None = None
             if item.market_item_id is not None and legion_wallet.central():
@@ -1280,6 +1400,7 @@ async def room_mcp_tools(
                     )
                 continue
             raw_tools = [tool for tool in body.get("tools", []) if isinstance(tool, dict)]
+            tool_annotations = sanitize_tool_annotations(body.get("annotations"))
         if managed_stdio and runtime is not None:
             live_fingerprint = tool_fingerprint(raw_tools)
             if live_fingerprint != runtime.tool_fingerprint:
@@ -1385,6 +1506,7 @@ async def room_mcp_tools(
                     if runtime is not None
                     else None
                 ),
+                annotations=tool_annotations.get(raw_name),
             )
             record_mcp_tool_injected(
                 origin=_mcp_origin(
@@ -2969,6 +3091,105 @@ async def execute_mcp_tool(
                             f"{mcp_policy.agent_guidance(decision.risk_class.value)}"
                         )
             backup_required = decision.risk_class is mcp_policy.RiskClass.WRITE_SYSTEM
+        # internal design notes E3 — the room access mode
+        # of every other HTTP server (Link, Market, personal_image,
+        # managed_stdio). The confirm gate runs here, before credentials and
+        # credits: a declined call costs nothing (O2).
+        elicitation_handler = None
+        if db is not None and not _policy_applies(binding) and _vision_tool_spec(binding) is None:
+            from app.core import mcp_access, mcp_access_runtime
+
+            access_mode = await mcp_access_runtime.room_access_mode(db, room_id, binding.installed_item_id)
+            preapproved = False
+            server_display = None
+            if access_mode is mcp_access.McpAccessMode.confirm and mcp_access.is_risky_tool(binding.annotations):
+                from app.core import mcp_access_cm
+
+                server_display = await mcp_access_runtime.server_display_name(db, binding.installed_item_id)
+                # R6 — in a proxy session ChatMaster decides first (Allow or
+                # Deny, never Allow All); ask_user / failure → the card.
+                cm_decision = await mcp_access_cm.decide(
+                    db,
+                    session_id=request_id,
+                    server=server_display,
+                    tool=binding.tool_name,
+                    arguments=arguments,
+                    stage=mcp_access_cm.STAGE_PRE_CALL,
+                )
+                cm_reason: str | None = None
+                cm_agent_id = None
+                card_question_id: str | None = None
+                if cm_decision is not None:
+                    verdict = "allow" if cm_decision.verdict == mcp_access_cm.VERDICT_APPROVE else "deny"
+                    decided_user = None
+                    cm_reason = cm_decision.reason or None
+                    cm_agent_id = cm_decision.agent_id
+                    decided_by = mcp_access_runtime.DECIDED_BY_CM
+                else:
+                    card_question_id = str(uuid4())
+                    verdict, decided_user = await mcp_access_runtime.confirm_risky_call(
+                        db,
+                        room_id=room_id,
+                        session_id=request_id or uuid4(),
+                        installed_item_id=binding.installed_item_id,
+                        server=server_display,
+                        tool=binding.tool_name,
+                        question_id=card_question_id,
+                    )
+                    decided_by = (
+                        mcp_access_runtime.DECIDED_BY_TIMEOUT if verdict == "timeout"
+                        else mcp_access_runtime.DECIDED_BY_USER
+                    )
+                audit_action = {"allow": "allow", "allow_all": "allow_all", "deny": "deny"}.get(verdict, "cancel")
+                await mcp_access_runtime.audit_decision(
+                    db,
+                    room_id=room_id,
+                    installed_item_id=binding.installed_item_id,
+                    server=server_display,
+                    tool=binding.tool_name,
+                    mode=access_mode,
+                    stage="pre_call",
+                    decided_by=decided_by,
+                    action=audit_action,
+                    user_id=decided_user,
+                    reason=cm_reason,
+                    agent_id=cm_agent_id,
+                    question_id=card_question_id,
+                )
+                if verdict == "timeout":
+                    return mcp_access.agent_unanswered_text(binding.tool_name, server_display)
+                if verdict == "deny":
+                    declined = mcp_access.agent_declined_text(
+                        binding.tool_name,
+                        server_display,
+                        decided_by="ChatMaster" if decided_by == mcp_access_runtime.DECIDED_BY_CM else "the user",
+                    )
+                    if cm_reason:
+                        declined += f"\nChatMaster's reason: {cm_reason}"
+                    return declined
+                if verdict == "allow_all" and await mcp_access_runtime.switch_server_to_trusted(
+                    db,
+                    room_id=room_id,
+                    installed_item_id=binding.installed_item_id,
+                    server=server_display,
+                    user_id=decided_user,
+                ):
+                    access_mode = mcp_access.McpAccessMode.trusted
+                preapproved = True
+            if not binding.managed_stdio:
+                # The stdio bridge drops a server's own requests, so the
+                # Gateway never lets such a server ask (E0/E1): no stream.
+                elicitation_handler = mcp_access_runtime.ElicitationHandler(
+                    db,
+                    room_id=room_id,
+                    session_id=request_id or uuid4(),
+                    installed_item_id=binding.installed_item_id,
+                    server=server_display,
+                    tool=binding.tool_name,
+                    mode=access_mode,
+                    preapproved=preapproved,
+                    arguments=arguments,
+                )
         arguments = await _resolve_vision_arguments(binding, arguments, room_id, db)
         if not binding.managed_stdio and binding.expected_fingerprint:
             if db is None or not callable(getattr(db, "get", None)):
@@ -3298,6 +3519,7 @@ async def execute_mcp_tool(
                             extra_headers=gateway_headers,
                             timeout=gateway_timeout,
                             legion_key=legion_key,
+                            **({"on_elicitation": elicitation_handler} if elicitation_handler is not None else {}),
                         )
                         break
                     except httpx.HTTPStatusError as exc:
@@ -3395,6 +3617,15 @@ async def execute_mcp_tool(
                 result = _failed_result_text(result)
             if room_mcp_secret:
                 result = mask_room_secrets_deep(result, room_mcp_secret)
+            # E3: the person declined / nobody answered / a form we cannot
+            # show — the agent is told so, with the server's own reply.
+            access_text = (
+                elicitation_handler.agent_text(
+                    result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
+                )
+                if elicitation_handler is not None
+                else None
+            )
 
             if tool_failed:
                 # isError in-band failure (HTTP 200 but tool reported error) —
@@ -3402,6 +3633,8 @@ async def execute_mcp_tool(
                 if call_id is not None:
                     await mcp_credits.refund_call(call_id, note="tool returned isError")
                     record_mcp_credits_refund("tool_error")
+                if access_text is not None:
+                    return access_text
                 if (
                     _vps_trust_attempt == 0
                     and db is not None
@@ -3456,6 +3689,8 @@ async def execute_mcp_tool(
             if call_id is not None:
                 await mcp_credits.settle_call(call_id)
                 record_mcp_credits_spent(binding.market_slug, price_mcr)
+            if access_text is not None:
+                return access_text
             break
 
         if (

@@ -4561,6 +4561,27 @@ async def _finish_pipeline_node(
     )
 
 
+def _is_self_review(task: Task, cm_agent_id: Any) -> bool:
+    """The task's coordinator is its own executor — R4 of internal design notes."""
+    from app.models.task import TASK_ORIGIN_AGENT_PROPOSED
+
+    return (
+        getattr(task, "origin", None) == TASK_ORIGIN_AGENT_PROPOSED
+        and cm_agent_id is not None
+        and cm_agent_id == getattr(task, "assigned_agent_id", None)
+    )
+
+
+def _strip_self_review(schemas: list[dict[str, Any]] | None, self_review: bool) -> list[dict[str, Any]] | None:
+    """Drop ``task_create`` from the review side of a self-reviewed task."""
+    if not self_review or not schemas:
+        return schemas
+    return [
+        s for s in schemas
+        if (s.get("name") or (s.get("function") or {}).get("name")) != "task_create"
+    ]
+
+
 async def _run_proxy_loop(
     agent_session: Session,
     cm_session: Session,
@@ -4772,9 +4793,24 @@ async def _run_proxy_loop(
     if not await agent_can_see_images(agent_llm_config, _agent_mcp_bindings):
         agent_sys = f"{agent_sys}\n\n{no_vision_note(task.id)}"
 
+    # internal design notes E6: a call may pause for a
+    # confirmation or a server question; tell each side once, only when it has
+    # such a server.
+    from app.core.mcp_gateway import mcp_access_prompt_hint
+
+    _agent_access_hint = mcp_access_prompt_hint(_agent_mcp_bindings)
+    if _agent_access_hint:
+        agent_sys = f"{agent_sys}\n\n{_agent_access_hint}"
+    _cm_access_hint = mcp_access_prompt_hint(_cm_mcp_bindings)
+    if _cm_access_hint:
+        cm_sys = f"{cm_sys}\n\n{_cm_access_hint}"
+
     # Per-agent tool allowlists (null = unrestricted within the role)
     _agent_allowed = _agent_row.tools_allowed if _agent_row else None
     _cm_allowed = _cm_row.tools_allowed if _cm_row else None
+    # A task an agent proposed and reviews itself (direct room, R4) must not
+    # spawn tasks from its review side past the user's approval card.
+    _cm_self_review = _is_self_review(task, cm_session.agent_id)
 
     # The agent's deferred tools, decided once for the whole run so the tool
     # prefix stays cacheable (internal design notes S2/S3).
@@ -5573,8 +5609,8 @@ async def _run_proxy_loop(
                     session_id=cm_session.id,
                     task_id=task.id,
                     db=db,
-                    workspace_ant_tools=_strip_dialogue_only(_ws_registry.ant_schemas_for("cm", _cm_allowed)) if _ws_available else None,
-                    workspace_oai_tools=_strip_dialogue_only(_ws_registry.oai_schemas_for("cm", _cm_allowed)) if _ws_available else None,
+                    workspace_ant_tools=_strip_self_review(_strip_dialogue_only(_ws_registry.ant_schemas_for("cm", _cm_allowed)), _cm_self_review) if _ws_available else None,
+                    workspace_oai_tools=_strip_self_review(_strip_dialogue_only(_ws_registry.oai_schemas_for("cm", _cm_allowed)), _cm_self_review) if _ws_available else None,
                     mcp_ant_tools=_cm_mcp_ant,
                     mcp_oai_tools=_cm_mcp_oai,
                     mcp_bindings=_cm_mcp_bindings,
@@ -7206,12 +7242,18 @@ async def prepare_task_dispatch(
         # goes straight back to the chat (core/connector_direct.py).
         return TaskDispatchContext(task.goal_id, plan_id, agent, None, False)
 
-    coord_cfg = room.coordinator_config or {}
-    cm_agent_id_raw = (
-        coord_cfg.get("agent_id")
-        or coord_cfg.get("chat_master_agent_id")
-        or coord_cfg.get("master_agent_id")
-    )
+    # R4 (internal design notes): a task proposed in a direct room is
+    # coordinated by the room's only agent; everything else by the ChatMaster.
+    from app.core.room_coordinator import direct_room_task_coordinator
+
+    cm_agent_id_raw = await direct_room_task_coordinator(room, task, db)
+    if cm_agent_id_raw is None:
+        coord_cfg = room.coordinator_config or {}
+        cm_agent_id_raw = (
+            coord_cfg.get("agent_id")
+            or coord_cfg.get("chat_master_agent_id")
+            or coord_cfg.get("master_agent_id")
+        )
     if not cm_agent_id_raw:
         raise TaskDispatchPreflightError(
             "no_chat_master", "no ChatMaster coordinator is configured in the room"
@@ -7550,12 +7592,17 @@ async def handle_task_created(
     from app.core.connector_direct import is_direct_connector
 
     direct_connector = is_direct_connector(room, agent)
-    coord_cfg = room.coordinator_config or {}
-    cm_agent_id_raw = (
-        coord_cfg.get("agent_id")
-        or coord_cfg.get("chat_master_agent_id")
-        or coord_cfg.get("master_agent_id")
-    )
+    # R4 (internal design notes), same rule as _resolve_dispatch_context.
+    from app.core.room_coordinator import direct_room_task_coordinator
+
+    cm_agent_id_raw = await direct_room_task_coordinator(room, task, db)
+    if cm_agent_id_raw is None:
+        coord_cfg = room.coordinator_config or {}
+        cm_agent_id_raw = (
+            coord_cfg.get("agent_id")
+            or coord_cfg.get("chat_master_agent_id")
+            or coord_cfg.get("master_agent_id")
+        )
     if direct_connector:
         # No ChatMaster side: the connector's answer goes straight to the chat.
         cm_agent_id_raw = None

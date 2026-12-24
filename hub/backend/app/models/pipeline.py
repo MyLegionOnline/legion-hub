@@ -46,7 +46,15 @@ TRIGGER_MANUAL = "manual"
 TRIGGER_AGENT = "agent"
 TRIGGER_CRON = "cron"
 TRIGGER_WEBHOOK = "webhook"
-TRIGGER_TYPES = frozenset({TRIGGER_MANUAL, TRIGGER_AGENT, TRIGGER_CRON, TRIGGER_WEBHOOK})
+# A run started because another pipeline of the room finished
+# (internal design notes); its trigger row has
+# type TRIGGER_PIPELINE_FINISHED.
+TRIGGER_PIPELINE = "pipeline"
+TRIGGER_TYPES = frozenset({
+    TRIGGER_MANUAL, TRIGGER_AGENT, TRIGGER_CRON, TRIGGER_WEBHOOK, TRIGGER_PIPELINE,
+})
+# pipeline_trigger.type of the chain trigger (core/pipelines/chain.py).
+TRIGGER_PIPELINE_FINISHED = "pipeline_finished"
 
 
 class PipelineDef(SQLModel, table=True):

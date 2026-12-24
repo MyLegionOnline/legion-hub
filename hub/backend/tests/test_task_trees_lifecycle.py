@@ -54,11 +54,17 @@ def flag_on(monkeypatch):
     monkeypatch.setenv("ROOM_TASK_WORKTREES", "1")
 
 
-def test_flag_default_off(monkeypatch):
+def test_flag_default_on(monkeypatch):
     monkeypatch.delenv("ROOM_TASK_WORKTREES", raising=False)
-    assert task_trees.task_worktrees_enabled() is False
-    monkeypatch.setenv("ROOM_TASK_WORKTREES", "true")
     assert task_trees.task_worktrees_enabled() is True
+    monkeypatch.setenv("ROOM_TASK_WORKTREES", "")
+    assert task_trees.task_worktrees_enabled() is True
+
+
+@pytest.mark.parametrize("value", ["0", "false", "No", " off "])
+def test_flag_switched_off(monkeypatch, value):
+    monkeypatch.setenv("ROOM_TASK_WORKTREES", value)
+    assert task_trees.task_worktrees_enabled() is False
 
 
 def test_task8_is_first_eight_hex():
@@ -67,7 +73,7 @@ def test_task8_is_first_eight_hex():
 
 
 def test_wants_tree_rules(monkeypatch):
-    monkeypatch.delenv("ROOM_TASK_WORKTREES", raising=False)
+    monkeypatch.setenv("ROOM_TASK_WORKTREES", "0")
     assert task_trees.wants_task_tree(_task()) is False
     # an existing tree is always kept, flag or not
     assert task_trees.wants_task_tree(_task(worktree="/workspace/.legion/wt/x")) is True
@@ -79,7 +85,7 @@ def test_wants_tree_rules(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_flag_off_checks_out_as_before(monkeypatch):
-    monkeypatch.delenv("ROOM_TASK_WORKTREES", raising=False)
+    monkeypatch.setenv("ROOM_TASK_WORKTREES", "0")
     monkeypatch.setattr(room_git_flow, "_working_branch", AsyncMock(return_value="dev"))
     create = AsyncMock(return_value={"ok": True})
     add = AsyncMock()
@@ -149,7 +155,7 @@ async def test_refused_tree_falls_back_to_checkout(flag_on, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_resume_reuses_tree_even_with_flag_off(monkeypatch):
-    monkeypatch.delenv("ROOM_TASK_WORKTREES", raising=False)
+    monkeypatch.setenv("ROOM_TASK_WORKTREES", "0")
     monkeypatch.setattr(room_git_flow, "_working_branch", AsyncMock(return_value="dev"))
     path = "/workspace/.legion/wt/abcd1234"
     add = AsyncMock(return_value={"ok": True, "created": False, "path": path})

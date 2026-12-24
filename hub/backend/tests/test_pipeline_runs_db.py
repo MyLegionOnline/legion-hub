@@ -667,6 +667,46 @@ async def test_when_other_branch_and_join_all(db, dispatched):
     assert run.status == RUN_SUCCEEDED
 
 
+async def test_not_taken_deps_over_one_task_make_one_edge(db, dispatched):
+    """Two not-taken deps resolve to their shared upstream: one edge, not three.
+
+    Prod 2026-12-21: scan depended on account, prepare and cleanup_orders, the
+    last two on account and not taken; every reconcile inserted the same
+    task_dependency row three times and the run never moved past account.
+    """
+    from sqlalchemy import select
+
+    from app.models.task import TaskDependency
+
+    flag = {"type": "object", "properties": {"setup": {"type": "boolean"},
+                                             "cleanup": {"type": "boolean"}}}
+    spec = {"roles": {"dev": {}}, "nodes": [
+        {**AGENT, "key": "account", "prompt": "Read the account", "output_schema": flag},
+        {**AGENT, "key": "prepare", "depends_on": ["account"],
+         "when": "nodes.account.output.setup", "prompt": "Prepare"},
+        {**AGENT, "key": "cleanup", "depends_on": ["account"],
+         "when": "nodes.account.output.cleanup", "prompt": "Clean up"},
+        {**AGENT, "key": "scan", "depends_on": ["account", "prepare", "cleanup"],
+         "prompt": "Scan"},
+    ]}
+    room_id, user_id, agent_id = await _room(db)
+    pdef = await _pipeline(db, room_id, agent_id, spec)
+    run, _ = await engine.create_run(pdef, db, run_input={}, trigger_type="manual")
+    account = _by(await _tasks(db, run), "account")
+    await _finish_task(db, account, output={"setup": False, "cleanup": False})
+    run = await _tick(db, run)
+    assert run.state["nodes"]["prepare"]["status"] == engine.NODE_NOT_TAKEN
+    assert run.state["nodes"]["cleanup"]["status"] == engine.NODE_NOT_TAKEN
+    scan = _by(await _tasks(db, run), "scan")
+    edges = (await db.execute(
+        select(TaskDependency.depends_on_id).where(TaskDependency.task_id == scan.id)
+    )).scalars().all()
+    assert edges == [account.id]
+    assert scan.id in dispatched
+    run = await _tick(db, run)  # a later reconcile adds nothing and does not fail
+    assert [t.pipeline_node_key for t in await _tasks(db, run)].count("scan") == 1
+
+
 async def test_when_join_any_success_ignores_not_taken(db, dispatched):
     room_id, user_id, agent_id = await _room(db)
     pdef = await _pipeline(db, room_id, agent_id, branch_spec("any_success"))

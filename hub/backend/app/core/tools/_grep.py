@@ -1,9 +1,14 @@
 """grep tool — search file contents in the workspace (agent only).
 
 Strategy:
-1. If workspace container is running → exec `grep -rn` (fast, uses ripgrep if available).
-2. Otherwise → backend fallback: walk tree via file API, apply re in Python
-   (files up to 256 KB, max 200 matches).
+1. If workspace container is running → exec ripgrep (`rg`). Its Rust regex
+   dialect matches the Python `re` the pattern was validated with (``a|b``,
+   ``(x)?``, ``\\d`` work as written — plain ``grep -e`` is BRE and treated them
+   literally), and it skips .gitignore'd trees (node_modules, target, dist),
+   ``.git`` and binary files.
+2. Otherwise, or when rg rejects the pattern (look-around, backreferences) →
+   backend fallback: walk tree via file API, apply re in Python
+   (files up to 256 KB).
 """
 from __future__ import annotations
 
@@ -189,23 +194,11 @@ async def _grep_in_container(
     max_results: int,
     tree: str | None = None,
 ) -> str | None:
-    """Run grep inside the container. Returns None if exec fails (caller falls back)."""
+    """Run ripgrep inside the container. Returns None if exec fails (caller falls back)."""
     from app.core import workspaced_client as wsd
     from app.core.task_trees import tree_container_path
 
-    flags = ["-r"]
-    if output_mode == "files":
-        flags.append("-l")
-    else:
-        flags.append("-n")
-    flags.append("--color=never")
-
-    if glob_filter:
-        include = _glob_to_include(glob_filter)
-        flags.append(f"--include={include}")
-
-    target = path_prefix or "."
-    cmd = ["grep"] + flags + ["-e", pattern, target]
+    cmd = rg_command(pattern, glob_filter, path_prefix, output_mode)
     try:
         result = await asyncio.wait_for(
             wsd.exec_in_workspace(
@@ -220,8 +213,11 @@ async def _grep_in_container(
     exit_code = result.get("exit_code", 2)
     stdout = result.get("stdout", "").strip()
 
-    if exit_code == 2:
-        return None  # grep error → fall back
+    # rg: 0 = matches, 1 = none, 2 = error. An error with output is a partial
+    # result (an unreadable file); without output it is a pattern rg rejects
+    # (look-around) or a missing rg — the Python fallback handles both.
+    if exit_code not in (0, 1) and not (exit_code == 2 and stdout):
+        return None
 
     if not stdout:
         return f"No matches for {pattern!r}"
@@ -322,8 +318,45 @@ async def _grep_fallback(
     return _truncate(out)
 
 
+# Always skipped: git internals and other tasks' worktrees (they duplicate the
+# room's files when the shared /workspace is searched).
+RG_EXCLUDES = ("!.git/", "!.legion/wt/")
+
+
+def rg_base_flags() -> list[str]:
+    """Flags shared by the grep and find_file rg calls.
+
+    ``--hidden`` keeps dot-dirs such as .github searchable (as grep -r did);
+    .gitignore still applies, also in a tree without its own .git.
+    """
+    flags = ["--color", "never", "--hidden", "--no-require-git", "--sort", "path"]
+    for g in RG_EXCLUDES:
+        flags += ["-g", g]
+    return flags
+
+
+def rg_command(
+    pattern: str, glob_filter: str | None, path_prefix: str, output_mode: str
+) -> list[str]:
+    """argv for the container search. rg always gets an explicit path: with
+    none it would read stdin instead of the tree."""
+    cmd = ["rg"] + rg_base_flags()
+    cmd += ["-l"] if output_mode == "files" else [
+        "-n", "--no-heading", "--max-columns", "500", "--max-columns-preview",
+    ]
+    include = _glob_to_include(glob_filter) if glob_filter else "*"
+    if include != "*":
+        # Only the file-name part goes to rg; the directory part is checked
+        # afterwards with the workspace glob rules (``**`` = any depth). A bare
+        # ``*`` is left out: an rg whitelist glob that matches a directory
+        # overrides .gitignore and would walk node_modules again.
+        cmd += ["-g", include]
+    cmd += ["-e", pattern, "--", path_prefix or "."]
+    return cmd
+
+
 def _glob_to_include(glob_pattern: str) -> str:
-    """Extract the filename glob component for grep --include.
+    """Extract the filename glob component for rg -g.
 
     '**/*.py'      → '*.py'
     'src/**/*.ts'  → '*.ts'

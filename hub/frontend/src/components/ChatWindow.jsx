@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useMemo, useCallback, memo } from 'react';
-import { Square, Send, MoreVertical, Paperclip, Smile, Cpu, Trash2, CheckSquare, CheckCircle, ArrowRightLeft, Play, Flag, Brain, File as FileIcon, ChevronDown, ChevronUp, Unlock, AlertTriangle, RotateCcw, Hourglass, Wrench, HelpCircle, ListChecks, Link2, Image as ImageIcon, ImageOff, GitMerge, GitCompare, Rocket, Pencil, ExternalLink, Download, Trash, Loader2, Lock } from 'lucide-react';
+import { Square, Send, MoreVertical, Paperclip, Smile, Cpu, Trash2, CheckSquare, CheckCircle, ArrowRightLeft, Play, Flag, Brain, File as FileIcon, ChevronDown, ChevronUp, Unlock, AlertTriangle, RotateCcw, Hourglass, Wrench, HelpCircle, ListChecks, Link2, Image as ImageIcon, ImageOff, GitMerge, GitCompare, Rocket, Pencil, ExternalLink, Download, Trash, Loader2, Lock, Server } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkBreaks from 'remark-breaks';
@@ -25,6 +25,17 @@ import { notifyRoomMcpChanged } from '../lib/roomMcp';
 import StorageBanner from './StorageBanner';
 import { RenewPlanLink } from './PlanBanner';
 import { PIPELINE_RUN_EVENT } from '../lib/pipelineUi';
+import { TaskProposalCard } from './TaskProposalCard';
+import { McpElicitationCard } from './McpElicitationCard';
+import {
+  MCP_ELICITATION, MCP_ACCESS_DECISION, ROOM_MCP_ACCESS_CHANGED,
+  collectMcpAccessResolutions, mcpCardIds, applyMcpAccessResolution, applyMcpAccessEvent,
+  isCardDecision, isMcpConfirmCard, confirmOutcome,
+} from '../lib/mcpAccess';
+import {
+  TASK_PROPOSED, TASK_PROPOSAL_DECIDED, collectTaskProposalResolutions, proposalCardIds,
+  applyTaskProposalResolution, applyTaskProposalEvent,
+} from '../lib/taskProposal';
 
 const AUTO_RETRY_EVENTS = new Set([
   'TASK_AUTO_RETRY_SCHEDULED', 'TASK_AUTO_RETRIED', 'TASK_AUTO_RETRY_EXHAUSTED', 'TASK_AUTO_RETRY_CANCELLED',
@@ -1142,6 +1153,9 @@ function AgentQuestionCard({ msg, token, roomId }) {
   const [oauthBusy, setOauthBusy] = useState(false);
   const [oauthError, setOauthError] = useState('');
 
+  // internal design notes E5: a Confirm-gate card is closed by its
+  // MCP_ACCESS_DECISION (here, in another tab, or by the timeout).
+  const mcpOutcome = confirmOutcome(msg.metadata?.mcp_access_resolution);
   const q0 = questions[0];
   const q1 = questions[1];
   // internal design notes Stage 6/7 — _confirm_mcp_oauth_reauth (mcp_gateway.py)
@@ -1240,6 +1254,25 @@ function AgentQuestionCard({ msg, token, roomId }) {
   };
 
   if (!q0) return null;
+
+  if (mcpOutcome) {
+    return (
+      <div className="flex justify-center my-3">
+        <div className="flex flex-col gap-1.5 px-4 py-3 rounded-xl text-xs max-w-md w-full"
+          style={{ background: 'rgba(99,102,241,0.07)', border: '1px solid var(--border)' }} data-testid="mcp-confirm-card">
+          <div className="flex items-start gap-2.5">
+            <HelpCircle size={14} style={{ color: '#818cf8', flexShrink: 0, marginTop: 1 }} />
+            <p className="flex-1 min-w-0 leading-snug whitespace-pre-wrap" style={{ color: 'var(--text-primary)' }}>{q0.question}</p>
+            <span className="flex-shrink-0" style={{ color: 'var(--text-muted)' }}>{msg.time}</span>
+          </div>
+          <span className="pl-6 text-[11px]" data-testid="mcp-confirm-status"
+            style={{ color: mcpOutcome.tone === 'ok' ? '#22c55e' : mcpOutcome.tone === 'warn' ? '#f97316' : 'var(--text-muted)' }}>
+            {mcpOutcome.text}
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   const btnBase = (active, color) => ({
     background: active ? `${color}22` : 'transparent',
@@ -2388,6 +2421,9 @@ function Message({ msg, prevMsg, tokenMap, taskActions, onPlanAccepted, onPlanEd
   if (msg.eventType === 'AGENT_QUESTION') {
     return <AgentQuestionCard msg={msg} token={taskActions?.token} roomId={taskActions?.roomId} />;
   }
+  if (msg.eventType === MCP_ELICITATION) {
+    return <McpElicitationCard msg={msg} token={taskActions?.token} roomId={taskActions?.roomId} />;
+  }
   if (msg.eventType === 'DIVERGENCE_REVIEW') {
     return (
       <DivergenceReviewCard
@@ -2445,6 +2481,9 @@ function Message({ msg, prevMsg, tokenMap, taskActions, onPlanAccepted, onPlanEd
   }
   if (TASK_CHANGE_EVENT_TYPES.has(msg.eventType)) {
     return <TaskChangeStatusCard msg={msg} />;
+  }
+  if (msg.eventType === TASK_PROPOSED) {
+    return <TaskProposalCard msg={msg} token={taskActions?.token} />;
   }
   if (msg.eventType === 'SESSION_STARTED') {
     return <SessionBadge msg={msg} tokenMap={tokenMap} />;
@@ -3518,6 +3557,9 @@ const EVENT_ICONS = {
   // Direct chat with an external agent (core/connector_direct.py).
   AGENT_BUSY: <AlertTriangle size={11} style={{ color: '#f97316' }} />,
   AGENT_QUESTION_ANSWERED: <CheckCircle size={11} style={{ color: '#22c55e' }} />,
+  // mcp_access_modes_plan: decisions without a card (automatic, ChatMaster) and mode switches.
+  [MCP_ACCESS_DECISION]: <Server size={11} style={{ color: 'var(--text-muted)' }} />,
+  [ROOM_MCP_ACCESS_CHANGED]: <Server size={11} style={{ color: '#818cf8' }} />,
 };
 
 function RemoteDivergencePushHint({ metadata }) {
@@ -3590,6 +3632,12 @@ function buildGroupedMessages(rawMsgs, currentUserId) {
   const pullConflictResolutions = new Map();
   // Questions an external agent asked that the owner answered by typing.
   const questionsAnsweredInChat = new Set();
+  // internal design notes E3: a card's status comes from later events.
+  const taskProposalResolutions = collectTaskProposalResolutions(rawMsgs);
+  const taskProposalCards = proposalCardIds(rawMsgs);
+  // internal design notes E5: MCP cards are closed by MCP_ACCESS_DECISION.
+  const mcpAccessResolutions = collectMcpAccessResolutions(rawMsgs);
+  const mcpCards = mcpCardIds(rawMsgs);
   for (const message of rawMsgs) {
     const eventType = message.event_type || 'MESSAGE';
     if (eventType === 'AGENT_QUESTION_ANSWERED' && message.metadata?.question_id) {
@@ -3639,6 +3687,19 @@ function buildGroupedMessages(rawMsgs, currentUserId) {
       entry.metadata = { ...entry.metadata, answered_in_chat: true };
       result.push(entry);
       continue;
+    }
+    if (eventType === TASK_PROPOSED) {
+      result.push(applyTaskProposalResolution(toMsgEntry(m, currentUserId), taskProposalResolutions));
+      continue;
+    }
+    if (eventType === MCP_ELICITATION || isMcpConfirmCard(eventType, m.metadata)) {
+      result.push(applyMcpAccessResolution(toMsgEntry(m, currentUserId), mcpAccessResolutions));
+      continue;
+    }
+    if (isCardDecision(eventType, m.metadata, mcpCards)) continue; // shown inside the card
+    if (eventType === TASK_PROPOSAL_DECIDED
+      && taskProposalCards.has(String(m.metadata?.proposal_id))) {
+      continue; // shown inside the card
     }
     if (TASK_CHANGE_EVENT_TYPES.has(eventType)) {
       const proposalId = m.metadata?.proposal_id;
@@ -3933,6 +3994,7 @@ function toMsgEntry(m, currentUserId) {
     senderId: m.sender_id,
     content: m.content,
     time: formatTime(m.timestamp),
+    postedAt: m.timestamp,
     eventType,
     taskId: m.task_id,
     metadata: m.metadata || {},
@@ -4487,7 +4549,7 @@ function RoomChat({ room, token, pullConflictFocus, onDelete, onRoomStateChange,
         // Membership changed (maybe in another tab) — every members cache refetches.
         if (eventType === 'ROOM_AGENTS_CHANGED') notifyRoomAgentsChanged(room.id);
         // Room MCP scope changed (maybe in another tab) — the MCP panel refetches.
-        if (eventType === 'ROOM_MCP_SCOPE_CHANGED') notifyRoomMcpChanged(room.id);
+        if (eventType === 'ROOM_MCP_SCOPE_CHANGED' || eventType === ROOM_MCP_ACCESS_CHANGED) notifyRoomMcpChanged(room.id);
 
         // Live planning indicator (PlanningIndicator) — mirror of
         // reconstructPlanningPhase, kept in sync with it.
@@ -4686,6 +4748,26 @@ function RoomChat({ room, token, pullConflictFocus, onDelete, onRoomStateChange,
               time: formatTime(data.timestamp),
             }];
           });
+          return;
+        }
+
+        // propose_task cards (internal design notes E3): a decision updates
+        // its card in place; a new revision greys out the one it replaces.
+        // MCP access decision (internal design notes E5): closes its card in
+        // place; a decision without a card on screen stays an ordinary line.
+        if (eventType === MCP_ACCESS_DECISION) {
+          const entry = toMsgEntry(data, currentUserId);
+          setMessages(prev => applyMcpAccessEvent(prev, entry) ?? (
+            prev.some(message => message.id === entry.id) ? prev : [...prev, entry]
+          ));
+          return;
+        }
+
+        if (eventType === TASK_PROPOSED || eventType === TASK_PROPOSAL_DECIDED) {
+          const entry = toMsgEntry(data, currentUserId);
+          setMessages(prev => applyTaskProposalEvent(prev, entry) ?? (
+            prev.some(message => message.id === entry.id) ? prev : [...prev, entry]
+          ));
           return;
         }
 

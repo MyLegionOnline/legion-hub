@@ -32,8 +32,13 @@ _TERMINAL_STATES = frozenset({"completed", "cancelled", "continued", "rejected",
 
 
 def task_worktrees_enabled() -> bool:
-    """``ROOM_TASK_WORKTREES`` — new tasks get their own worktree (default off)."""
-    return os.getenv("ROOM_TASK_WORKTREES", "").strip().lower() in {"1", "true", "yes", "on"}
+    """``ROOM_TASK_WORKTREES`` — new tasks get their own worktree.
+
+    On by default since v0.1.15; ``0`` / ``false`` / ``no`` / ``off`` is the
+    emergency switch back to the shared tree. Tasks that already began keep
+    the mode they started in (:func:`wants_task_tree`).
+    """
+    return os.getenv("ROOM_TASK_WORKTREES", "").strip().lower() not in {"0", "false", "no", "off"}
 
 
 def task8_of(task_id: "UUID | str") -> str:

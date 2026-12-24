@@ -213,3 +213,16 @@ async def test_workspaced_failure_surfaces_as_409():
                                     "stderr": "branch is checked out — cannot discard the active branch"})
     assert exc.value.status_code == 409
     assert "checked out" in exc.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["running", "waiting_review"])
+async def test_refuses_branch_of_an_unfinished_pipeline_run(status):
+    room, user = _room(), _user()
+    run = MagicMock(status=status)
+    db = _db([], [], [run])  # sessions, task lookup (none), run lookup
+    db.get = AsyncMock(return_value=room)
+    with pytest.raises(HTTPException) as exc:
+        await _call(db, room, user, "pipeline/daily-1a2b3c4d")
+    assert exc.value.status_code == 409
+    assert status in exc.value.detail

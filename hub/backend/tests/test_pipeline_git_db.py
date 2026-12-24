@@ -313,3 +313,75 @@ async def test_node_merge_conflict_waits_on_a_person(db, real_branch, git, monke
     assert write.state == TaskState.WAITING_REVIEW
     run = await _tick(db, run)
     assert run.status == RUN_RUNNING and run.state["waiting_human"] is True
+
+
+@pytest.fixture
+def by_hand(monkeypatch, git):
+    """The Git panel's merge of a kept branch: the listing, the checks, the reconcile."""
+    from app.core import branch_reconcile, merge_checks
+    from app.core import workspaced_client as wsd
+
+    calls = SimpleNamespace(merges=[], result={"ok": True, "sha": "hand1"}, merged=False)
+
+    async def listing(room_id, bases):
+        return [{"name": n, "merged": calls.merged} for n in bases]
+
+    async def merge(room_id, db, **kw):
+        calls.merges.append(kw)
+        return calls.result
+
+    async def reconcile(room_id, db):
+        return None
+
+    monkeypatch.setattr(wsd, "list_workspace_branches", listing)
+    monkeypatch.setattr(merge_checks, "merge_with_checks", merge)
+    monkeypatch.setattr(branch_reconcile, "reconcile_after_git_change", reconcile)
+    return calls
+
+
+async def _cancelled(db):
+    run, _ = await _start(db, two_steps())
+    await _finish_task(db, _by(await _tasks(db, run), "write"))
+    return await engine.cancel_run(run, db)
+
+
+async def test_kept_branch_merges_by_hand(db, real_branch, git, by_hand):
+    run = await _cancelled(db)
+    assert await engine.merge_run_branch(run, db) == "dev"
+    call = by_hand.merges[0]
+    assert (call["branch"], call["target"], call["strategy"], call["scope"]) == \
+        (run.run_branch, "dev", None, "quick")
+    await db.refresh(run)
+    assert run.status == RUN_CANCELLED
+    assert run.state["git"]["status"] == landing.GIT_MERGED
+    assert _by(await _tasks(db, run), "write").merge_commit == "hand1"
+
+
+@pytest.mark.parametrize("result,code", [
+    ({"ok": False, "conflict": True}, "conflict"),
+    ({"ok": False, "conflict": True, "checks_failed": True}, "checks_failed"),
+])
+async def test_kept_branch_that_does_not_merge_stays_kept(db, real_branch, git, by_hand, result, code):
+    run = await _cancelled(db)
+    by_hand.result = result
+    with pytest.raises(landing.ReviewError) as err:
+        await engine.merge_run_branch(run, db)
+    assert err.value.code == code
+    await db.refresh(run)
+    assert run.status == RUN_CANCELLED and run.state["git"]["status"] == landing.GIT_KEPT
+
+
+async def test_merge_by_hand_never_bypasses_the_run(db, real_branch, git, by_hand):
+    run, _ = await _start(db, two_steps())
+    with pytest.raises(landing.ReviewError) as err:
+        await engine.merge_run_branch(run, db)
+    assert err.value.code == "not_finished"
+    run = await _complete_all(db, run)
+    with pytest.raises(landing.ReviewError) as err:
+        await engine.merge_run_branch(run, db)
+    assert err.value.code == "checks_running"
+    await landing.finish_review_checks(run.id, db)
+    await db.refresh(run)
+    await engine.merge_run_branch(run, db)
+    assert run.status == RUN_SUCCEEDED
+    assert by_hand.merges == [] and len(git.merges) == 1  # approved, not merged around

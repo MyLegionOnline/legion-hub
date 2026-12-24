@@ -2,7 +2,8 @@
  *
  * list      — the room's pipelines with their last run; New, Import.
  * editor    — PipelineEditor (new or a new version of one).
- * pipeline  — one pipeline: runs, triggers (E8 schedules, E9 webhooks), versions (view, roll back), graph, export.
+ * pipeline  — one pipeline: runs, triggers (E8 schedules, E9 webhooks, chain triggers), versions (view, roll back), graph, export;
+ *             "Runs next" names the pipelines its end starts.
  * run       — one run: tasks with outputs, graph with statuses, cancel, Run again.
  *
  * Live: ChatWindow re-emits the room's `pipeline_run` WS frames as the window
@@ -19,6 +20,7 @@ import { inputCls, inputStyle, PIPELINE_RUN_EVENT } from '../lib/pipelineUi';
 import { PipelineGraph } from './PipelineGraph';
 import { RunDialog, RunList, RunDetail, RunStatusBadge } from './PipelineRuns';
 import { TriggerList } from './PipelineTriggers';
+import { RunsNext } from './PipelineChains';
 
 
 function useRoomAgents(roomId, token) {
@@ -118,6 +120,7 @@ export function PipelinesTab({ room, token, focus = null }) {
         setSection={(section) => setView(v => ({ ...v, section, runId: null }))}
         runId={view.runId}
         openRun={(runId) => setView(v => ({ ...v, runId }))}
+        openPipeline={openPipeline}
         onBack={() => setView({ name: 'list' })}
         onEdit={() => setView({ name: 'editor', pipeline: view.pipeline })}
         onRun={(input) => startRun(view.pipeline, input)}
@@ -216,7 +219,7 @@ export function PipelinesTab({ room, token, focus = null }) {
 /* One pipeline                                                              */
 /* ------------------------------------------------------------------------ */
 
-function PipelineView({ room, token, pipeline, section, setSection, runId, openRun, tick, onBack, onEdit, onRun, onChanged, onArchived }) {
+function PipelineView({ room, token, pipeline, section, setSection, runId, openRun, openPipeline, tick, onBack, onEdit, onRun, onChanged, onArchived }) {
   const doExport = async () => {
     const res = await pipelinesRequest(token, `/${room.id}/pipelines/${pipeline.id}/export`);
     if (res.ok) download(`${slug(pipeline.name)}.pipeline.json`, res.data);
@@ -243,9 +246,11 @@ function PipelineView({ room, token, pipeline, section, setSection, runId, openR
         <button type="button" className={btn} style={{ ...btnStyle, color: '#f87171' }} onClick={doArchive}><Archive size={12} /> {pt('archive')}</button>
       </div>
       {pipeline.description && <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>{pipeline.description}</p>}
+      <RunsNext pipeline={pipeline} onOpenPipeline={openPipeline} />
 
       {runId ? (
         <RunDetail room={room} token={token} pipeline={pipeline} runId={runId} refreshTick={tick}
+          onOpenPipeline={openPipeline}
           onBack={() => openRun(null)} onRunAgain={(input) => onRun(input ?? {})} />
       ) : (
         <div className="flex flex-col lg:flex-row gap-4">
@@ -261,7 +266,7 @@ function PipelineView({ room, token, pipeline, section, setSection, runId, openR
             {section === 'versions'
               ? <VersionList room={room} token={token} pipeline={pipeline} tick={tick} onChanged={onChanged} />
               : section === 'triggers'
-                ? <TriggerList room={room} token={token} pipeline={pipeline} refreshTick={tick} onOpenRun={openRun} />
+                ? <TriggerList room={room} token={token} pipeline={pipeline} refreshTick={tick} onOpenRun={openRun} onOpenPipeline={openPipeline} />
                 : <RunList room={room} token={token} pipeline={pipeline} refreshTick={tick} onOpen={openRun} />}
           </div>
           <div className="flex-shrink-0 overflow-auto rounded-xl p-2 self-start" style={{ border: '1px solid var(--border)', maxWidth: '100%' }}>

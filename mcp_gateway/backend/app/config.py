@@ -97,3 +97,9 @@ def _env_bool(name: str, default: bool) -> bool:
 # Local development can explicitly opt into HTTP, but not via request data.
 MCP_GATEWAY_REQUIRE_HTTPS = _env_bool("MCP_GATEWAY_REQUIRE_HTTPS", True)
 MCP_GATEWAY_DNS_REBIND_PROTECTION = _env_bool("MCP_GATEWAY_DNS_REBIND_PROTECTION", True)
+# internal design notes O1: how long a call waits for the
+# answer to a server's question (MCP elicitation) before answering ``cancel``.
+# Hub's own wait for the person must stay below this value.
+MCP_ELICITATION_TIMEOUT_SEC = float(os.getenv("MCP_ELICITATION_TIMEOUT_SECONDS", "300"))
+# Seconds between keep-alive frames of a streamed /v1/execute while it waits.
+MCP_STREAM_HEARTBEAT_SEC = float(os.getenv("MCP_GATEWAY_STREAM_HEARTBEAT_SEC", "15"))

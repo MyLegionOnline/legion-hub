@@ -5,7 +5,8 @@
  * who saved it (their Hub setting), the input of its runs, on/off. The list
  * shows the schedule in words and the next fires; the form previews them
  * while the schedule is edited.
- * Webhook triggers (E9) are listed below the schedules (PipelineWebhooks.jsx).
+ * Webhook triggers (E9) are listed below the schedules (PipelineWebhooks.jsx),
+ * chain triggers ("after another pipeline") below them (PipelineChains.jsx).
  */
 import { useEffect, useMemo, useState } from 'react';
 import { Clock, Loader2, Plus, Trash2, Pencil, X } from 'lucide-react';
@@ -14,6 +15,8 @@ import { pt } from '../lib/pipelinesI18n';
 import { inputFormFields, inputToForm, formToInput } from '../lib/pipelineSpec';
 import { InputFields } from './PipelineRuns';
 import { WebhookList } from './PipelineWebhooks';
+import { ChainList } from './PipelineChains';
+import { CHAIN_TYPE } from '../lib/triggerFields';
 import ScheduleBuilder from './PipelineScheduleBuilder';
 import { ruleSummary, scheduleBody, stateFromTrigger } from '../lib/scheduleRule';
 
@@ -185,7 +188,7 @@ function TriggerRow({ room, token, pipeline, trigger, onChanged, onEdit, onOpenR
   );
 }
 
-export function TriggerList({ room, token, pipeline, refreshTick, onOpenRun }) {
+export function TriggerList({ room, token, pipeline, refreshTick, onOpenRun, onOpenPipeline }) {
   const [triggers, setTriggers] = useState(null);
   const [error, setError] = useState(null);
   const [editing, setEditing] = useState(null); // 'new' | trigger
@@ -204,8 +207,9 @@ export function TriggerList({ room, token, pipeline, refreshTick, onOpenRun }) {
 
   if (error) return <p className="text-xs" style={{ color: '#f87171' }}>{error}</p>;
   if (!triggers) return <Loader2 size={14} className="animate-spin" style={{ color: 'var(--text-muted)' }} />;
-  const schedules = triggers.filter(t => t.type !== 'webhook');
+  const schedules = triggers.filter(t => t.type === 'cron');
   const webhooks = triggers.filter(t => t.type === 'webhook');
+  const chains = triggers.filter(t => t.type === CHAIN_TYPE);
   return (
     <div className="flex flex-col gap-2" data-testid="pipeline-triggers">
       <p className="text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>{pt('schedules')}</p>
@@ -229,6 +233,8 @@ export function TriggerList({ room, token, pipeline, refreshTick, onOpenRun }) {
       )}
       <WebhookList room={room} token={token} pipeline={pipeline} webhooks={webhooks}
         onChanged={reload} onOpenRun={onOpenRun} />
+      <ChainList room={room} token={token} pipeline={pipeline} chains={chains}
+        onChanged={reload} onOpenRun={onOpenRun} onOpenPipeline={onOpenPipeline} />
     </div>
   );
 }

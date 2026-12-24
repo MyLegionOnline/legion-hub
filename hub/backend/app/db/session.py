@@ -1374,6 +1374,22 @@ BEGIN
         INSERT INTO hub_data_migration (name) VALUES ('room_mcp_default_rows_v1');
     END IF;
 END $$""",
+    # ── internal design notes E2 ──
+    # room_mcp_access comes from create_all; the DDL below is the same table for
+    # a database where create_all could not run it. No row = "ask", so
+    # existing rooms keep today's behaviour and nothing is backfilled.
+    """CREATE TABLE IF NOT EXISTS room_mcp_access (
+        room_id UUID NOT NULL REFERENCES room(id) ON DELETE CASCADE,
+        user_installed_item_id UUID NOT NULL REFERENCES user_installed_item(id) ON DELETE CASCADE,
+        mode VARCHAR(16) NOT NULL DEFAULT 'ask',
+        updated_by UUID REFERENCES "user"(id) ON DELETE SET NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (room_id, user_installed_item_id),
+        CONSTRAINT ck_room_mcp_access_mode CHECK (mode IN ('ask', 'confirm', 'trusted'))
+    )""",
+    # Tool annotation hints of a link MCP, outside tools_snapshot and its
+    # fingerprint (R4): NULL until the next check, which reads as "no hints".
+    "ALTER TABLE mcp_connection_snapshot ADD COLUMN IF NOT EXISTS tool_annotations JSON",
 ]
 
 

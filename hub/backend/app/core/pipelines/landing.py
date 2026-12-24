@@ -16,7 +16,9 @@ run *lands* once:
   noted; it is resolved in git and approved again.
 
 A ``failed`` or ``cancelled`` run does not land: its branch is kept when it
-holds work, dropped when it does not.
+holds work, dropped when it does not. A person may still merge a kept branch
+from the Git panel (:func:`merge_kept_branch`): the quick checks run on the
+merge result, a conflict merges nothing, and the run keeps its status.
 
 What the landing decided is kept in ``run.state["git"]``; an open review in
 ``run.state["review"]``.
@@ -37,6 +39,7 @@ from app.core.pipelines import spec as pspec
 from app.models.pipeline import (
     RUN_CANCELLED,
     RUN_FAILED,
+    RUN_TERMINAL_STATUSES,
     RUN_WAITING_REVIEW,
     PipelineDef,
     PipelineRun,
@@ -229,30 +232,50 @@ async def keep_unlanded_branch(run: PipelineRun, db: AsyncSession) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def _merge_into_working(run: PipelineRun, working_branch: str, db: AsyncSession) -> dict:
-    """Clean ``merge --no-ff`` of the run branch into the working branch."""
+async def _merge_into_working(
+    run: PipelineRun, working_branch: str, db: AsyncSession, *, by_hand: bool = False,
+) -> dict:
+    """Clean ``merge --no-ff`` of the run branch into the working branch.
+
+    ``by_hand`` — the kept branch of a finished run: no review checked it, so
+    the room's quick checks run on the merge result first.
+    """
     from app.core import workspaced_client as wsd
     from app.core.events import emit_event
     from app.core.room_git_flow import keep_live_head
 
     name = await _pdef_name(run, db)
+    message = f"merge pipeline: {run.run_branch} → {working_branch} — {name}"
     try:
         async with keep_live_head(run.room_id, db, merged_branch=run.run_branch):
-            merge = await wsd.merge_workspace_branch(
-                str(run.room_id), run.run_branch, target=working_branch, theirs=False,
-                message=f"merge pipeline: {run.run_branch} → {working_branch} — {name}",
-            )
+            if by_hand:
+                from app.core.merge_checks import merge_with_checks
+
+                merge = await merge_with_checks(
+                    run.room_id, db, branch=run.run_branch, target=working_branch,
+                    message=message, strategy=None, scope="quick", working_branch=working_branch,
+                )
+            else:
+                merge = await wsd.merge_workspace_branch(
+                    str(run.room_id), run.run_branch, target=working_branch, theirs=False,
+                    message=message,
+                )
     except Exception as exc:
         logger.warning("pipelines: merge of run %s failed: %s", run.id, exc)
         return {"ok": False, "error": str(exc)}
 
+    if merge.get("checks_failed"):  # MERGE_CHECKS_FAILED is already emitted
+        await db.commit()
+        failed = ", ".join((merge.get("merge_checks") or {}).get("failed") or []) or "the checks"
+        return {"ok": False, "checks_failed": True, "error": f"{failed} fail on the merge result"}
     if merge.get("conflict"):
         await emit_event(
             room_id=run.room_id,
             event_type="GIT_CONFLICT",
             content=(
                 f'Conflict while merging pipeline run "{name}" ({run.run_branch}) '
-                f"into {working_branch} — resolve it, then approve the run again."
+                f"into {working_branch} — "
+                + ("nothing was merged." if by_hand else "resolve it, then approve the run again.")
             ),
             db=db,
             metadata={"pipeline_run_id": str(run.id), "branch": run.run_branch,
@@ -282,6 +305,37 @@ async def _merge_into_working(run: PipelineRun, working_branch: str, db: AsyncSe
     except Exception:
         logger.warning("pipelines: promotion hook failed for run %s", run.id, exc_info=True)
     return {"ok": True, "merge_commit": sha}
+
+
+async def merge_kept_branch(run: PipelineRun, db: AsyncSession) -> str:
+    """Merge the unmerged branch of a finished run; returns the target branch.
+
+    The run keeps its status (a cancelled run stays cancelled). Raises
+    :class:`ReviewError` when nothing was merged.
+    """
+    from app.core import workspaced_client as wsd
+
+    if run.status not in RUN_TERMINAL_STATUSES:
+        raise ReviewError("not_finished", f"the run is {run.status}: its branch merges when it finishes")
+    working = (await _flow(run, db)).working_branch
+    branch = run.run_branch
+    info = next(
+        (b for b in await wsd.list_workspace_branches(str(run.room_id), {branch: working})
+         if b.get("name") == branch), None,
+    ) if branch else None
+    if info is None:
+        raise ReviewError("no_branch", "the branch of this run is not in the workspace")
+    if info.get("merged") is True:
+        raise ReviewError("already_merged", f"{branch} is already merged into {working}")
+    result = await _merge_into_working(run, working, db, by_hand=True)
+    if result.get("checks_failed"):
+        raise ReviewError("checks_failed", f"{result['error']} — nothing was merged")
+    if result.get("conflict"):
+        await db.commit()
+        raise ReviewError("conflict", f"{branch} conflicts with {working} — nothing was merged")
+    if not result.get("ok"):
+        raise ReviewError("merge_failed", result.get("error") or "merge failed")
+    return working
 
 
 async def _stamp_task_merges(run: PipelineRun, sha: Optional[str], db: AsyncSession) -> None:
@@ -514,6 +568,6 @@ async def resolve_run_review(
 
 __all__ = [
     "LANDED", "WAITING", "RETRY", "land_run", "keep_unlanded_branch",
-    "open_run_review", "resolve_run_review", "resume_review_checks", "ReviewError",
+    "open_run_review", "resolve_run_review", "merge_kept_branch", "resume_review_checks", "ReviewError",
     "PIPELINE_RUN_REVIEW_OPENED", "PIPELINE_RUN_MERGED",
 ]

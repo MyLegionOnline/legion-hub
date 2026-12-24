@@ -138,6 +138,8 @@ async def create_tasks_with_deps(
             if dep_id == task.id:
                 logger.warning("task_deps: task %s lists itself in depends_on — skipping", task.id)
                 continue
+            if dep_id in resolved:
+                continue  # listed twice: one edge (task_dependency's primary key)
             resolved.append(dep_id)
             new_edges.append((task.id, dep_id))
             db.add(TaskDependency(task_id=task.id, depends_on_id=dep_id))

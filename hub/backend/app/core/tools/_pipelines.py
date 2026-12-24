@@ -12,9 +12,10 @@ skill, not here.
 * ``pipeline_propose`` — a "Save pipeline" card in the chat; the person saves
   it (core/pipelines/proposals.py). ChatMaster never saves a template.
 * ``pipeline_run`` — queue a run of a saved template (trigger ``agent``).
-* ``pipeline_triggers`` — a template's schedules and webhooks (never a key).
-* ``pipeline_trigger_propose`` — a card to create or change a schedule or a
-  webhook; the person applies it (core/pipelines/trigger_proposals.py).
+* ``pipeline_triggers`` — a template's schedules, webhooks and chain triggers
+  ("after pipeline A ends", never a key).
+* ``pipeline_trigger_propose`` — a card to create or change a schedule, a
+  webhook or a chain trigger; the person applies it (core/pipelines/trigger_proposals.py).
 
 The tools are dialogue-only (registry ``DIALOGUE_ONLY_TOOLS``): a reviewing
 ChatMaster inside a task session never starts or edits pipelines.
@@ -115,13 +116,14 @@ async def _session_user(ctx: ToolContext) -> Optional[UUID]:
 
 
 async def _trigger_summary(def_id: UUID, ctx: ToolContext) -> str:
-    from app.models.pipeline import TRIGGER_WEBHOOK, PipelineTrigger
+    from app.models.pipeline import TRIGGER_PIPELINE_FINISHED, TRIGGER_WEBHOOK, PipelineTrigger
 
     rows = (
         await ctx.db.execute(select(PipelineTrigger).where(PipelineTrigger.def_id == def_id))
     ).scalars().all()
     parts = []
-    for kind, label in (("cron", "schedule"), (TRIGGER_WEBHOOK, "webhook")):
+    for kind, label in (("cron", "schedule"), (TRIGGER_WEBHOOK, "webhook"),
+                        (TRIGGER_PIPELINE_FINISHED, "chain trigger")):
         of_kind = [t for t in rows if t.type == kind]
         if of_kind:
             on = sum(1 for t in of_kind if t.enabled)
@@ -489,8 +491,10 @@ class PipelineRunTool(_PipelineTool):
 class PipelineTriggersTool(_PipelineTool):
     name = "pipeline_triggers"
     description = (
-        "List one pipeline's triggers: schedules (cron, time zone, next runs, input) and "
-        "webhooks (URL path, filter, input map, delivery id, last delivery). Keys are never shown."
+        "List one pipeline's triggers: schedules (cron, time zone, next runs, input), "
+        "webhooks (URL path, filter, input map, delivery id, last delivery) and chain triggers "
+        "(runs after another pipeline ends), plus the pipelines this one starts when it ends. "
+        "Keys are never shown."
     )
     input_schema: dict[str, Any] = {
         "type": "object",
@@ -502,10 +506,11 @@ class PipelineTriggersTool(_PipelineTool):
     mutating = False
 
     async def execute(self, ctx: ToolContext, tool_input: dict[str, Any]) -> str:
+        from app.core.pipelines import chain as pchain
         from app.core.pipelines import triggers as ptriggers
         from app.core.pipelines import webhooks as pwebhooks
         from app.core.pipelines.proposals import find_pipeline
-        from app.models.pipeline import TRIGGER_WEBHOOK, PipelineTrigger
+        from app.models.pipeline import TRIGGER_PIPELINE_FINISHED, TRIGGER_WEBHOOK, PipelineDef, PipelineTrigger
 
         pdef = await find_pipeline(ctx.room_id, (tool_input or {}).get("pipeline"), ctx.db)
         if pdef is None:
@@ -523,13 +528,41 @@ class PipelineTriggersTool(_PipelineTool):
         tz_note = ("A new schedule, or a changed cron, uses the person's time zone "
                    f"{await user_timezone(ctx.db, await _session_user(ctx), ctx.room_id)} "
                    "(Settings → Profile); write times in it.")
+        nexts = (await pchain.downstream(ctx.db, ctx.room_id)).get(pdef.id) or []
+        next_line = ("When it ends it starts: " + "; ".join(
+            f"{n['pipeline_name']!r} on {'/'.join(n['statuses'])} ({'on' if n['enabled'] else 'off'})"
+            for n in nexts)) if nexts else ""
         if not rows:
-            return (f"Pipeline {pdef.name} has no schedules or webhooks. Propose one with "
-                    "pipeline_trigger_propose; it starts runs without a person, so ask first.\n" + tz_note)
+            return "\n".join(x for x in (
+                f"Pipeline {pdef.name} has no schedules, webhooks or chain triggers. Propose one with "
+                "pipeline_trigger_propose; it starts runs without a person, so ask first.",
+                next_line, tz_note) if x)
         lines = [f"Triggers of pipeline {pdef.name} ({len(rows)}):"]
         for t in rows:
             state = "on" if t.enabled else "off"
-            if t.type == TRIGGER_WEBHOOK:
+            if t.type == TRIGGER_PIPELINE_FINISHED:
+                config = pchain.config_from(t)
+                source_id = pchain._uuid(config["source_pipeline_id"])
+                source = await ctx.db.get(PipelineDef, source_id) if source_id else None
+                if source is not None and source.room_id != pdef.room_id:
+                    source = None
+                lines.append(f"- chain trigger {t.id} ({state}) "
+                             f"{pchain.describe(config, source.name if source else None)} → this pipeline")
+                if source is None:
+                    lines.append("  its source pipeline no longer exists: it starts nothing")
+                elif source.archived_at is not None:
+                    lines.append("  its source pipeline is archived: it starts nothing until restored")
+                if config["filters"]:
+                    lines.append("  filter: " + _json(config["filters"]))
+                if config["input_map"]:
+                    lines.append("  input_map: " + _json(config["input_map"]))
+                if config["input"]:
+                    lines.append("  fixed input: " + _short(_json(config["input"]), 400))
+                last = (t.cursor or {}).get("last_event")
+                if last:
+                    lines.append(f"  last event {last.get('at')}: {last.get('result')}"
+                                 + (f" ({_short(str(last.get('detail')), 200)})" if last.get("detail") else ""))
+            elif t.type == TRIGGER_WEBHOOK:
                 w = pwebhooks.webhook_out(t, pdef.room_id)
                 lines.append(f"- webhook {t.id} ({state}) POST {w['path']}")
                 lines.append(f"  auth={w['auth']}, at most {w['max_runs_per_hour']} runs/hour"
@@ -558,6 +591,8 @@ class PipelineTriggersTool(_PipelineTool):
                          + (f" (run {t.last_run_id})" if t.last_run_id else ""))
             if t.last_error:
                 lines.append(f"  last error: {_short(t.last_error, 300)}")
+        if next_line:
+            lines.append(next_line)
         lines.append(tz_note)
         return "\n".join(lines)
 
@@ -565,15 +600,17 @@ class PipelineTriggersTool(_PipelineTool):
 class PipelineTriggerProposeTool(_PipelineTool):
     name = "pipeline_trigger_propose"
     description = (
-        "Show the person a card to add a schedule (type='cron') or a webhook (type='webhook') "
-        "to a pipeline, or, with trigger_id, to change or turn one on/off. Nothing changes "
-        "until they apply it; a new webhook's key is shown to them, never to you."
+        "Show the person a card to add a schedule (type='cron'), a webhook (type='webhook') or a "
+        "chain trigger (type='pipeline_finished': run this pipeline after another one ends) to a "
+        "pipeline, or, with trigger_id, to change or turn one on/off. Nothing changes until they "
+        "apply it; a new webhook's key is shown to them, never to you."
     )
     input_schema: dict[str, Any] = {
         "type": "object",
         "properties": {
             "pipeline": {"type": "string", "description": "Pipeline id or exact name."},
-            "type": {"type": "string", "enum": ["cron", "webhook"], "description": "For a new trigger."},
+            "type": {"type": "string", "enum": ["cron", "webhook", "pipeline_finished"],
+                     "description": "For a new trigger."},
             "trigger_id": {"type": "string", "description": "An existing trigger to change (see pipeline_triggers)."},
             "cron": {"type": "string", "description": "Schedule: five cron fields in the person's time zone, at least 5 minutes apart. Or give 'rule' instead."},
             "rule": {
@@ -590,21 +627,30 @@ class PipelineTriggerProposeTool(_PipelineTool):
                     "Example, every second Tuesday at 10: {freq:'weekly', interval:2, weekdays:['TU'], times:['10:00']}."
                 ),
             },
-            "input": {"type": "object", "description": "Run input (schedule), or the fixed part of it (webhook)."},
+            "source_pipeline": {"type": "string", "description": (
+                "pipeline_finished: id or exact name of the pipeline after which this one runs "
+                "(same room, not this one, no loop).")},
+            "statuses": {"type": "array", "items": {"type": "string", "enum": [
+                "succeeded", "partial", "failed", "cancelled"]},
+                "description": "pipeline_finished: which ends of the source count; default ['succeeded']."},
+            "input": {"type": "object", "description": "Run input (schedule), or the fixed part of it (webhook, pipeline_finished)."},
             "enabled": {"type": "boolean"},
             "auth": {"type": "string", "enum": ["hmac", "token"], "description": "Webhook: signature (default) or key in a header."},
             "filters": {
                 "type": "array",
-                "description": "Webhook: conditions that must all hold, [{path, op: eq|in|exists|regex, value}].",
+                "description": ("Webhook / pipeline_finished: conditions that must all hold, "
+                                "[{path, op: eq|in|exists|regex, value}]."),
                 "items": {"type": "object"},
             },
             "input_map": {
                 "type": "object",
-                "description": "Webhook: run input field -> payload path ($ = whole payload, $headers.<name>).",
+                "description": ("Run input field -> path. Webhook: payload path ($ = whole payload, "
+                                "$headers.<name>). pipeline_finished: outputs.<step>.<field> or "
+                                "run.status / run.nodes_by_key.<step>.status of the source run."),
                 "additionalProperties": {"type": "string"},
             },
             "idempotency_path": {"type": "string", "description": "Webhook: path of the delivery id, e.g. $headers.X-GitHub-Delivery."},
-            "max_runs_per_hour": {"type": "integer", "description": "Webhook: 1-120, default 30."},
+            "max_runs_per_hour": {"type": "integer", "description": "Webhook: 1-120, default 30; pipeline_finished: default 20."},
             "note": {"type": "string", "description": "One sentence for the card: why this trigger."},
         },
         "required": ["pipeline"],
@@ -615,7 +661,7 @@ class PipelineTriggerProposeTool(_PipelineTool):
         from app.core.pipelines.trigger_proposals import propose_trigger
 
         args = dict(tool_input or {})
-        for key in ("input", "filters", "input_map"):
+        for key in ("input", "filters", "input_map", "statuses"):
             if isinstance(args.get(key), str):
                 try:
                     args[key] = json.loads(args[key]) if args[key].strip() else None
@@ -629,7 +675,10 @@ class PipelineTriggerProposeTool(_PipelineTool):
             return "\n".join(["Error: nothing was proposed. Fix these and call pipeline_trigger_propose again.",
                               *(f"- {e}" for e in result.errors)])
         md = result.metadata
-        what = "schedule" if md["type"] == "cron" else "webhook"
+        from app.core.pipelines import chain as pchain
+        from app.core.pipelines.trigger_proposals import WHAT
+
+        what = WHAT.get(md["type"], md["type"])
         head = (f"The card to {'change the' if md['action'] == 'update' else 'add a'} {what} of "
                 f"{md['pipeline_name']!r} is in the chat. Nothing changes until the person applies it.")
         lines = [head]
@@ -638,6 +687,12 @@ class PipelineTriggerProposeTool(_PipelineTool):
             lines.append(f"Schedule {sched} in {md['timezone']}; next runs (UTC): "
                          + ", ".join(md["next_fires"][:3]) + ".")
             lines.append("Each run is paid work started without a person; say so.")
+        elif md["type"] == "pipeline_finished":
+            chain = md["chain"]
+            lines.append(f"It runs {md['pipeline_name']!r} "
+                         f"{pchain.describe(chain, chain.get('source_pipeline_name'))}; "
+                         "runs of the source that ended before it is saved start nothing.")
+            lines.append("Each run it starts is paid work started without a person; say so.")
         elif md["action"] == "create":
             lines.append("When they create it, the card shows the URL and the key once (not to you). "
                          "Tell them to put both into the sending system.")

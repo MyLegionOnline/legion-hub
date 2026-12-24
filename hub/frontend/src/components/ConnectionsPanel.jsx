@@ -12,6 +12,7 @@ import {
   Link2,
   Loader,
   LogIn,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -294,7 +295,7 @@ export function McpPriceInfo({ callPrice, toolPrices }) {
   );
 }
 
-function LegacyMcpCard({ item, onDelete, onStart, onStop, onRetry, onLogin, onUpdateSecret, ownerLabel, busyId }) {
+function LegacyMcpCard({ item, onDelete, onStart, onStop, onRetry, onLogin, onUpdateSecret, onEdit, ownerLabel, busyId }) {
   const isHosted = item.origin === 'personal_image';
   const isLink = item.origin === 'link';
   const running = item.personal_status === 'running' || item.personal_status === 'starting';
@@ -326,6 +327,7 @@ function LegacyMcpCard({ item, onDelete, onStart, onStop, onRetry, onLogin, onUp
           {isHosted && <button disabled={busy} onClick={() => running ? onStop(item) : onStart(item)} className="flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded" style={{ color: running ? '#fcd34d' : 'var(--accent-light)', background: running ? 'rgba(245,158,11,0.12)' : 'var(--accent-dim)', opacity: busy ? 0.55 : 1 }} title={running ? 'Stop the personal image' : 'Start the personal image'}>
             {busy ? <Loader size={12} className="animate-spin" /> : running ? <Square size={11} /> : <Play size={11} />}{running ? 'Stop' : 'Start'}
           </button>}
+          {isLink && <button disabled={busy} className="btn-ghost p-1.5" title="Edit name, URL or authorization" aria-label="Edit" onClick={() => onEdit(item)} style={{ color: 'var(--text-secondary)', opacity: busy ? 0.45 : 0.8 }}><Pencil size={14} /></button>}
           <button disabled={busy} className="btn-ghost p-1.5" title="Disconnect" onClick={() => onDelete(item)} style={{ color: '#f87171', opacity: busy ? 0.45 : 0.8 }}><Trash2 size={14} /></button>
         </div>
       </div>
@@ -803,6 +805,114 @@ function ManualOAuthClientModal({ item, onClose, onRegistered }) {
 // (which reactivates a disabled Secret and invalidates the cached MCP
 // verification) when a binding already exists, or creates a fresh Secret and
 // binds it when the item was never bound (e.g. added with "Not bound").
+function EditLinkMcpModal({ token, item, secretOptions, onClose, onSaved }) {
+  const [loaded, setLoaded] = useState(null);
+  const [name, setName] = useState(item.name);
+  const [url, setUrl] = useState('');
+  const [authMode, setAuthMode] = useState('none');
+  const [secretChoice, setSecretChoice] = useState('');
+  const [newToken, setNewToken] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    api(`/api/v1/user-installed-items/${item.id}/link-settings`, token).then(async response => {
+      if (!response.ok) throw new Error(await readApiError(response, 'Could not load the MCP settings.'));
+      const settings = await response.json();
+      if (cancelled) return;
+      setLoaded(settings);
+      setName(settings.name);
+      setUrl(settings.url);
+      setAuthMode(settings.auth_mode);
+      setSecretChoice(settings.bearer_secret_id || '');
+    }).catch(errorValue => { if (!cancelled) setError(errorValue.message || 'Could not load the MCP settings.'); });
+    return () => { cancelled = true; };
+  }, [item.id, token]);
+
+  const bearerSecrets = secretOptions.filter(secret => secret.kind === 'mcp_header' && secret.state === 'active');
+  const currentSecretListed = !loaded?.bearer_secret_id || bearerSecrets.some(secret => secret.id === loaded.bearer_secret_id);
+  const urlChanged = loaded && url.trim() !== loaded.url;
+  const oauthResets = loaded?.auth_mode === 'oauth' && (authMode !== 'oauth' || urlChanged);
+  const needsSecret = authMode === 'bearer' && (secretChoice === '__new__' ? !newToken.trim() : !secretChoice);
+
+  const rebindBearer = async () => {
+    let secretId = secretChoice;
+    if (secretChoice === '__new__') {
+      const created = await api('/api/v1/secrets', token, { method: 'POST', body: JSON.stringify({ kind: 'mcp_header', label: `${name.trim()} — Bearer`, value: newToken.trim() }) });
+      if (!created.ok) throw new Error(await readApiError(created, 'Could not create the Secret.'));
+      secretId = (await created.json()).id;
+    }
+    const bindingsResponse = await api(`/api/v1/secrets/bindings?resource_type=installed_mcp&resource_id=${item.id}`, token);
+    if (!bindingsResponse.ok) throw new Error(await readApiError(bindingsResponse, 'Could not load the Secret binding.'));
+    const existing = (await bindingsResponse.json()).filter(binding => binding.purpose === 'mcp_auth_header');
+    if (existing.length === 1 && existing[0].secret_id === secretId) return;
+    for (const binding of existing) {
+      const removed = await api(`/api/v1/secrets/${binding.secret_id}/bindings/${binding.id}`, token, { method: 'DELETE' });
+      if (!removed.ok) throw new Error(await readApiError(removed, 'Could not unbind the previous Secret.'));
+    }
+    const bound = await api(`/api/v1/secrets/${secretId}/bindings`, token, { method: 'POST', body: JSON.stringify({ resource_type: 'installed_mcp', resource_id: item.id, purpose: 'mcp_auth_header', injection_config: { mode: 'bearer' } }) });
+    if (!bound.ok) throw new Error(await readApiError(bound, 'The settings were saved, but the Secret could not be bound.'));
+  };
+
+  const submit = async event => {
+    event.preventDefault();
+    if (saving || !loaded || needsSecret) return;
+    setSaving(true); setError('');
+    try {
+      // Only the mode is sent: the stored auth block (OAuth issuer, client…)
+      // never reaches the browser, and the Hub keeps it while URL and mode stay.
+      const auth = authMode === 'none' ? {} : { auth: { mode: authMode } };
+      const response = await api(`/api/v1/user-installed-items/${item.id}`, token, { method: 'PATCH', body: JSON.stringify({ name: name.trim(), custom_config: { url: url.trim(), ...auth } }) });
+      if (!response.ok) throw new Error(await readApiError(response, 'Could not save the MCP settings.'));
+      const updated = await response.json();
+      if (authMode === 'bearer') await rebindBearer();
+      await onSaved(updated);
+    } catch (errorValue) {
+      setError(errorValue.message || 'Could not save the MCP settings.');
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center p-3" style={{ background: 'rgba(0,0,0,0.55)' }}>
+      <form onSubmit={submit} className="w-full max-w-md rounded-2xl p-4 sm:p-5 space-y-3" style={{ background: 'var(--bg-panel)', border: '1px solid var(--border)' }} data-testid="edit-link-mcp-modal">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="font-semibold">Edit MCP "{item.name}"</h2>
+            <p className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>Changes are saved in place, rooms keep the server. The check starts automatically.</p>
+          </div>
+          <button type="button" className="btn-ghost p-1" onClick={onClose} aria-label="Close"><X size={17} /></button>
+        </div>
+        {!loaded && !error ? <div className="flex justify-center py-6"><Loader size={18} className="animate-spin" style={{ color: 'var(--accent)' }} /></div> : loaded && <>
+          <label className="block text-sm">Name<input required maxLength={255} value={name} onChange={event => setName(event.target.value)} className="input mt-1 w-full" /></label>
+          {name.trim() !== loaded.name && <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Tool names follow the server name (mcp__name__tool): agents see the new names from their next step.</p>}
+          <label className="block text-sm">HTTP(S) URL MCP<input required type="url" value={url} onChange={event => setUrl(event.target.value)} className="input mt-1 w-full" placeholder="https://example.com/mcp" /></label>
+          <label className="block text-sm">Authorization method<select value={authMode} onChange={event => setAuthMode(event.target.value)} className="input mt-1 w-full"><option value="none">No authorization</option><option value="bearer">Bearer secret</option><option value="oauth">Provider sign-in (OAuth)</option></select></label>
+          {authMode === 'bearer' && <>
+            <label className="block text-sm">Bearer secret<select value={secretChoice} onChange={event => setSecretChoice(event.target.value)} className="input mt-1 w-full">
+              <option value="">Choose a Secret</option>
+              {!currentSecretListed && <option value={loaded.bearer_secret_id}>Current Secret</option>}
+              {bearerSecrets.map(secret => <option key={secret.id} value={secret.id}>{secret.label}</option>)}
+              <option value="__new__">Enter a new token…</option>
+            </select></label>
+            {secretChoice === '__new__' && <label className="block text-sm">New token<input type="password" autoFocus value={newToken} onChange={event => setNewToken(event.target.value)} className="input mt-1 w-full font-mono" placeholder="sk-…" /></label>}
+          </>}
+          {oauthResets && <p className="rounded-lg p-2.5 text-[11px]" style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)' }}>The provider sign-in was issued for the old settings and will be removed.{authMode === 'oauth' ? ' Sign in again on the card after saving.' : ''}</p>}
+          {authMode === 'oauth' && loaded.auth_mode !== 'oauth' && <p className="rounded-lg p-2.5 text-[11px]" style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)' }}>After saving, press "Sign in" on the card to log in with the provider.</p>}
+        </>}
+        <ErrorMessage>{error}</ErrorMessage>
+        <div className="flex justify-end gap-2">
+          <button type="button" className="btn-ghost" onClick={onClose}>Cancel</button>
+          <button type="submit" disabled={saving || !loaded || needsSecret} className="btn-primary flex items-center gap-1.5" style={{ opacity: saving ? 0.6 : 1 }}>
+            {saving && <Loader size={13} className="animate-spin" />}Save and check
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function UpdateSecretModal({ token, item, onClose, onSaved }) {
   const [value, setValue] = useState('');
   const [saving, setSaving] = useState(false);
@@ -917,6 +1027,7 @@ export function ConnectionsPanel({ token, user }) {
   const [installedFlash, setInstalledFlash] = useState('');
   const [manualOAuthItem, setManualOAuthItem] = useState(null);
   const [secretUpdateItem, setSecretUpdateItem] = useState(null);
+  const [editItem, setEditItem] = useState(null);
   const [confirmDialog, setConfirmDialog] = useState(null);
 
   const load = useCallback(async () => {
@@ -996,6 +1107,12 @@ export function ConnectionsPanel({ token, user }) {
     setSecretUpdateItem(null);
     await verifyLink(item);
   }, [secretUpdateItem, verifyLink]);
+
+  const saveEditedLink = useCallback(async updated => {
+    setEditItem(null);
+    updateLegacy(updated);
+    await verifyLink(updated);
+  }, [updateLegacy, verifyLink]);
 
   const registerManualOAuthClient = useCallback(async ({ clientId, clientSecret }) => {
     const item = manualOAuthItem;
@@ -1094,5 +1211,5 @@ export function ConnectionsPanel({ token, user }) {
   const onRoomChanged = (id, roomId, attached) => setPersonalItems(current => current.map(item => item.id === id ? { ...item, room_bindings: attached ? [...(item.room_bindings || []), { room_id: roomId, available: item.ready_for_room, status: item.ready_for_room ? 'available' : 'unavailable' }] : (item.room_bindings || []).filter(binding => String(binding.room_id) !== String(roomId)) } : item));
 
   const sortedPersonal = useMemo(() => [...personalItems].sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)), [personalItems]);
-  return <div className="flex-1 overflow-auto p-4 sm:p-5 md:p-8" style={{ background: 'var(--bg-base)' }}><div className="max-w-5xl mx-auto"><div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 mb-7"><div><p className="text-xs font-semibold tracking-widest uppercase" style={{ color: 'var(--accent-light)' }}>Legion Market</p><h1 className="text-2xl font-semibold mt-1" style={{ color: 'var(--text-primary)' }}>MCP servers</h1><p className="text-sm mt-2" style={{ color: 'var(--text-secondary)' }}>Connected MCP servers. Verified managed MCPs can be assigned to rooms.</p></div><button className="btn-primary flex items-center justify-center gap-2 whitespace-nowrap" onClick={() => { setUpdateItem(null); setShowAdd(true); }}><Plus size={16} /> Add an MCP</button></div>{installedFlash && <p className="text-xs mb-4" style={{ color: '#34d399' }}>{installedFlash}</p>}<ErrorMessage className="mb-4">{error}</ErrorMessage>{!loading && usage && <ResourceSummary usage={usage} />}{loading ? <div className="flex justify-center py-12"><Loader size={22} className="animate-spin" style={{ color: 'var(--accent)' }} /></div> : !sortedPersonal.length && !legacyItems.length ? <div className="rounded-2xl p-6 sm:p-10 text-center border" style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)', color: 'var(--text-secondary)' }}><Link2 className="mx-auto mb-3" size={28} /><p>No MCP servers yet.</p><p className="text-xs mt-1">Paste a configuration from the documentation or use advanced mode for HTTP/Docker.</p><button className="btn-primary mt-4 text-sm" onClick={() => setShowAdd(true)}><Plus size={14} /> Add the first MCP</button></div> : <><p className="text-xs font-semibold tracking-wide uppercase mb-3" style={{ color: 'var(--text-muted)' }}>Personal MCP · {sortedPersonal.length}</p><div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">{sortedPersonal.map(item => <PersonalMcpCard key={item.id} item={item} usage={usage} onDelete={remove} onLifecycle={lifecycle} onRoomAssign={setRoomItem} onUpdate={itemToUpdate => { setUpdateItem(itemToUpdate); setShowAdd(true); }} busyId={busyId} progress={progress[item.id]} operationError={operationErrors[item.id]} requestConfirm={requestConfirm} />)}{legacyItems.map(item => <LegacyMcpCard key={item.id} item={item} onDelete={removeLegacy} onStart={row => legacyLifecycle(row, 'start')} onStop={row => legacyLifecycle(row, 'stop')} onRetry={verifyLink} onLogin={loginLink} onUpdateSecret={setSecretUpdateItem} ownerLabel={ownerLabel} busyId={busyId} />)}</div></>}{showAdd && <AddMcpModal token={token} secretOptions={secretOptions} usage={usage} updateItem={updateItem} onClose={() => { setShowAdd(false); setUpdateItem(null); }} onCreated={onCreated} onUpdated={onUpdated} onInstalled={item => { updateLegacy(item); setInstalledFlash(item.mcp_status?.status === 'checking' ? `MCP "${item.name}" created, checking the endpoint.` : `MCP "${item.name}" connected.`); }} onItemUpdated={updateLegacy} />}{roomItem && <RoomBindingModal token={token} item={roomItem} onClose={() => setRoomItem(null)} onLifecycle={lifecycle} onChanged={onRoomChanged} />}{manualOAuthItem && <ManualOAuthClientModal item={manualOAuthItem} onClose={() => setManualOAuthItem(null)} onRegistered={registerManualOAuthClient} />}{secretUpdateItem && <UpdateSecretModal token={token} item={secretUpdateItem} onClose={() => setSecretUpdateItem(null)} onSaved={saveUpdatedSecret} />}{confirmDialog && <ConfirmDialog message={confirmDialog.message} onCancel={() => setConfirmDialog(null)} onConfirm={confirmDialog.onConfirm} />}</div></div>;
+  return <div className="flex-1 overflow-auto p-4 sm:p-5 md:p-8" style={{ background: 'var(--bg-base)' }}><div className="max-w-5xl mx-auto"><div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 mb-7"><div><p className="text-xs font-semibold tracking-widest uppercase" style={{ color: 'var(--accent-light)' }}>Legion Market</p><h1 className="text-2xl font-semibold mt-1" style={{ color: 'var(--text-primary)' }}>MCP servers</h1><p className="text-sm mt-2" style={{ color: 'var(--text-secondary)' }}>Connected MCP servers. Verified managed MCPs can be assigned to rooms.</p></div><button className="btn-primary flex items-center justify-center gap-2 whitespace-nowrap" onClick={() => { setUpdateItem(null); setShowAdd(true); }}><Plus size={16} /> Add an MCP</button></div>{installedFlash && <p className="text-xs mb-4" style={{ color: '#34d399' }}>{installedFlash}</p>}<ErrorMessage className="mb-4">{error}</ErrorMessage>{!loading && usage && <ResourceSummary usage={usage} />}{loading ? <div className="flex justify-center py-12"><Loader size={22} className="animate-spin" style={{ color: 'var(--accent)' }} /></div> : !sortedPersonal.length && !legacyItems.length ? <div className="rounded-2xl p-6 sm:p-10 text-center border" style={{ background: 'var(--bg-panel)', borderColor: 'var(--border)', color: 'var(--text-secondary)' }}><Link2 className="mx-auto mb-3" size={28} /><p>No MCP servers yet.</p><p className="text-xs mt-1">Paste a configuration from the documentation or use advanced mode for HTTP/Docker.</p><button className="btn-primary mt-4 text-sm" onClick={() => setShowAdd(true)}><Plus size={14} /> Add the first MCP</button></div> : <><p className="text-xs font-semibold tracking-wide uppercase mb-3" style={{ color: 'var(--text-muted)' }}>Personal MCP · {sortedPersonal.length}</p><div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">{sortedPersonal.map(item => <PersonalMcpCard key={item.id} item={item} usage={usage} onDelete={remove} onLifecycle={lifecycle} onRoomAssign={setRoomItem} onUpdate={itemToUpdate => { setUpdateItem(itemToUpdate); setShowAdd(true); }} busyId={busyId} progress={progress[item.id]} operationError={operationErrors[item.id]} requestConfirm={requestConfirm} />)}{legacyItems.map(item => <LegacyMcpCard key={item.id} item={item} onDelete={removeLegacy} onStart={row => legacyLifecycle(row, 'start')} onStop={row => legacyLifecycle(row, 'stop')} onRetry={verifyLink} onLogin={loginLink} onUpdateSecret={setSecretUpdateItem} onEdit={setEditItem} ownerLabel={ownerLabel} busyId={busyId} />)}</div></>}{showAdd && <AddMcpModal token={token} secretOptions={secretOptions} usage={usage} updateItem={updateItem} onClose={() => { setShowAdd(false); setUpdateItem(null); }} onCreated={onCreated} onUpdated={onUpdated} onInstalled={item => { updateLegacy(item); setInstalledFlash(item.mcp_status?.status === 'checking' ? `MCP "${item.name}" created, checking the endpoint.` : `MCP "${item.name}" connected.`); }} onItemUpdated={updateLegacy} />}{roomItem && <RoomBindingModal token={token} item={roomItem} onClose={() => setRoomItem(null)} onLifecycle={lifecycle} onChanged={onRoomChanged} />}{manualOAuthItem && <ManualOAuthClientModal item={manualOAuthItem} onClose={() => setManualOAuthItem(null)} onRegistered={registerManualOAuthClient} />}{editItem && <EditLinkMcpModal token={token} item={editItem} secretOptions={secretOptions} onClose={() => setEditItem(null)} onSaved={saveEditedLink} />}{secretUpdateItem && <UpdateSecretModal token={token} item={secretUpdateItem} onClose={() => setSecretUpdateItem(null)} onSaved={saveUpdatedSecret} />}{confirmDialog && <ConfirmDialog message={confirmDialog.message} onCancel={() => setConfirmDialog(null)} onConfirm={confirmDialog.onConfirm} />}</div></div>;
 }

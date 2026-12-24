@@ -134,6 +134,14 @@ from app.models.message import Message
 from app.models.room import Room
 from app.models.room import RoomAgentLink
 from app.models.session.base import Session
+from app.core.task_proposal import (
+    TOOL_NAME as PROPOSE_TASK_TOOL_NAME,
+    compact_error as compact_proposal_error,
+    handle_propose_task,
+    prompt_hint as propose_task_prompt_hint,
+    propose_task_mode as resolve_propose_task_mode,
+    propose_task_tool,
+)
 from app.models.task import Task, TaskDependency
 from app.models.user import User
 from app.repositories.session import SessionRepository
@@ -1441,6 +1449,7 @@ async def _call_llm_with_tools_impl(
     force_text: bool = False,
     force_tool: str | None = None,
     secret_value: SecretValue | None = None,
+    propose_task_mode: str | None = None,
 ) -> _LLMTurnResult:
     """Call the LLM with session tools for the current direct-session kind.
 
@@ -1498,6 +1507,8 @@ async def _call_llm_with_tools_impl(
             tools_payload.append(OFFER_PLAN_TOOL_ANTHROPIC)
         if include_task_change:
             tools_payload.append(PROPOSE_TASK_CHANGE_TOOL_ANTHROPIC)
+        if propose_task_mode:
+            tools_payload.append(propose_task_tool(propose_task_mode, "anthropic"))
         body: dict[str, Any] = {
             "model": model,
             "system": system_prompt,
@@ -1586,6 +1597,8 @@ async def _call_llm_with_tools_impl(
         oai_tools.append(OFFER_PLAN_TOOL_OPENAI)
     if include_task_change:
         oai_tools.append(PROPOSE_TASK_CHANGE_TOOL_OPENAI)
+    if propose_task_mode:
+        oai_tools.append(propose_task_tool(propose_task_mode, "openai"))
     # Malformed tool-call JSON is a transient model failure — retry once.
     for attempt in range(2):
         create_kwargs: dict[str, Any] = {
@@ -3365,8 +3378,13 @@ async def _call_with_ws_loop_impl(
     secret_value: SecretValue | None = None,
     before_tool: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     tool_offer: Any = None,
+    propose_task_mode: str | None = None,
 ) -> _LLMTurnResult:
     """Call LLM in a loop until text or a validated session-level tool call.
+
+    ``propose_task_mode`` (internal design notes) offers
+    ``propose_task``. Unlike the confirmation tools it does not end the turn:
+    the draft and its card are saved in place and the model carries on.
 
     In the explicit legacy cumulative mode, stops early
     (``budget_exhausted=True``) when cumulative session tokens reach
@@ -3644,6 +3662,17 @@ async def _call_with_ws_loop_impl(
 
     tool_notes: list[dict[str, str]] = []
 
+    async def _run_propose_task(tool_input: Any) -> tuple[str, bool]:
+        try:
+            return await handle_propose_task(
+                session_id=session_id, agent_id=agent_id, tool_input=tool_input, db=db,
+            )
+        except Exception as exc:  # noqa: BLE001 — a failed draft never ends the turn
+            logger.warning(
+                "user_sessions: propose_task failed in session %s", session_id, exc_info=True
+            )
+            return compact_proposal_error(RuntimeError(f"internal error: {exc}")), True
+
     def _note_iteration(calls: list[str], results: list[str]) -> None:
         if not calls:
             return
@@ -3857,6 +3886,10 @@ async def _call_with_ws_loop_impl(
                 )
             if include_task_change:
                 tools = stable_tool_schemas([*tools, PROPOSE_TASK_CHANGE_TOOL_ANTHROPIC])
+            if propose_task_mode:
+                tools = stable_tool_schemas(
+                    [*tools, propose_task_tool(propose_task_mode, "anthropic")]
+                )
             return tools
 
         all_tools = _ant_tools_now()
@@ -4099,6 +4132,18 @@ async def _call_with_ws_loop_impl(
                             "tool_use_id": tool_id,
                             "content": "Draft validated. Waiting for confirmation card action.",
                         })
+                elif tool_name == PROPOSE_TASK_TOOL_NAME and propose_task_mode:
+                    await _emit_tool_call(tool_name, tool_input_data)
+                    result_text, is_error = await _run_propose_task(tool_input_data)
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": tool_id,
+                        "content": result_text,
+                        **({"is_error": True} if is_error else {}),
+                    })
+                    args_str = json.dumps(tool_input_data, ensure_ascii=False, default=str)[:300]
+                    note_calls.append(f"{tool_name}({args_str})")
+                    note_results.append(f"### {tool_name} {args_str}\n{result_text}")
                 elif tool_name in _CLOSE_NAMES:
                     close_block = block
                     tool_results.append({
@@ -4242,6 +4287,8 @@ async def _call_with_ws_loop_impl(
             tools = stable_tool_schemas([*tools, PROPOSE_PLAN_TOOL_OPENAI, OFFER_PLAN_TOOL_OPENAI])
         if include_task_change:
             tools = stable_tool_schemas([*tools, PROPOSE_TASK_CHANGE_TOOL_OPENAI])
+        if propose_task_mode:
+            tools = stable_tool_schemas([*tools, propose_task_tool(propose_task_mode, "openai")])
         return tools
 
     all_oai_tools = _oai_tools_now()
@@ -4454,6 +4501,17 @@ async def _call_with_ws_loop_impl(
                         "tool_call_id": tc.id,
                         "content": "Draft validated. Waiting for confirmation card action.",
                     })
+            elif tc.function.name == PROPOSE_TASK_TOOL_NAME and propose_task_mode:
+                await _emit_tool_call(tc.function.name, tool_args)
+                result_text, _ = await _run_propose_task(tool_args)
+                working_oai.append({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": result_text,
+                })
+                args_str = json.dumps(tool_args, ensure_ascii=False, default=str)[:300]
+                note_calls_oai.append(f"{tc.function.name}({args_str})")
+                note_results_oai.append(f"### {tc.function.name} {args_str}\n{result_text}")
             elif tc.function.name in _CLOSE_NAMES:
                 close_tc = (tc, tool_args)
                 working_oai.append({
@@ -4597,6 +4655,7 @@ async def _preflight_direct_user_request(
     matrix_key: str | None,
     agent_id: UUID | None,
     db: AsyncSession,
+    propose_task_mode: str | None = None,
 ) -> ContextAssembly:
     """Preflight the non-workspace user request with its actual tool schema.
 
@@ -4621,6 +4680,8 @@ async def _preflight_direct_user_request(
             tools.append(PROPOSE_PLAN_TOOL_ANTHROPIC)
         if matrix_key == "user_cm_p1":
             tools.append(PROPOSE_TASK_CHANGE_TOOL_ANTHROPIC)
+        if propose_task_mode:
+            tools.append(propose_task_tool(propose_task_mode, "anthropic"))
     else:
         tools = [
             close_tool_for_kind(matrix_key, "openai") if matrix_key else OPENAI_CLOSE_TOOL
@@ -4629,6 +4690,8 @@ async def _preflight_direct_user_request(
             tools.append(PROPOSE_PLAN_TOOL_OPENAI)
         if matrix_key == "user_cm_p1":
             tools.append(PROPOSE_TASK_CHANGE_TOOL_OPENAI)
+        if propose_task_mode:
+            tools.append(propose_task_tool(propose_task_mode, "openai"))
 
     session_remaining = (
         max(0, TOKEN_LIMIT - session.tokens_in - session.tokens_out)
@@ -4714,6 +4777,86 @@ async def _close_for_context_preflight(
 # just-stored pending_plan — would be silently overwritten.  Read by the
 # "Form a plan" endpoint, which refuses rather than joins the race.
 _ACTIVE_TURNS: set[UUID] = set()
+
+
+async def _propose_task_mode_for(
+    session: Session, agent_id: UUID | None, db: AsyncSession
+) -> str | None:
+    """The ``propose_task`` mode of this dialogue turn, or ``None`` (R1)."""
+    if session.kind != "user_agent_p2" or agent_id is None:
+        return None
+    try:
+        room = await db.get(Room, session.room_id)
+        agent = await db.get(Agent, agent_id)
+        return resolve_propose_task_mode(session, room, agent)
+    except Exception:  # noqa: BLE001 — the tool is optional, the turn is not
+        logger.warning(
+            "user_sessions: propose_task availability check failed for session %s",
+            session.id, exc_info=True,
+        )
+        return None
+
+
+_PROPOSE_TASK_FALLBACK_REPLY = (
+    "I have proposed a separate task; it is shown as a card above. "
+    "It is created only when you approve it."
+)
+
+
+async def _finish_plain_propose_task(
+    session: Session,
+    result: _LLMTurnResult,
+    history: list[dict[str, Any]],
+    request_history: list[dict[str, Any]],
+    *,
+    llm_config: dict[str, Any],
+    system_prompt: str,
+    matrix_key: str | None,
+    agent_id: UUID | None,
+    db: AsyncSession,
+    propose_task_mode: str | None,
+) -> tuple[_LLMTurnResult, list[dict[str, Any]]]:
+    """Run a ``propose_task`` call from the plain (no workspace) path.
+
+    Saves the draft (or gets the repair instruction), records the exchange in
+    the dialogue's history as the workspace loop's tool notes would, and asks
+    the model once for its text reply with tools disabled. A failed draft is
+    not retried as a tool call: the model reads the error and answers in text.
+    """
+    try:
+        result_text, _ = await handle_propose_task(
+            session_id=session.id, agent_id=agent_id, tool_input=result.tool_input, db=db,
+        )
+    except Exception as exc:  # noqa: BLE001 — a failed draft never ends the turn
+        logger.warning("user_sessions: propose_task failed in session %s", session.id, exc_info=True)
+        result_text = compact_proposal_error(RuntimeError(f"internal error: {exc}"))
+    notes = [
+        {"role": "assistant", "content": _tool_note_text([PROPOSE_TASK_TOOL_NAME])},
+        {"role": "user", "content": f"[tool results]\n\n### {PROPOSE_TASK_TOOL_NAME}\n{result_text}"},
+    ]
+    history.extend(notes)
+    _save_history(session, history)
+    db.add(session)
+    await db.flush()
+    follow_history = [*request_history, *notes]
+    follow = await _call_llm_with_tools(
+        llm_config,
+        system_prompt,
+        follow_history,
+        matrix_key=matrix_key,
+        force_text=True,
+        db=db,
+        agent_id=agent_id,
+        request_id=session.id,
+        propose_task_mode=propose_task_mode,
+    )
+    follow.tokens_in = (follow.tokens_in or 0) + (result.tokens_in or 0)
+    follow.tokens_out = (follow.tokens_out or 0) + (result.tokens_out or 0)
+    follow.tool_input = None
+    follow.tool_name = None
+    if not (follow.text or "").strip():
+        follow.text = _PROPOSE_TASK_FALLBACK_REPLY
+    return follow, follow_history
 
 
 def turn_in_progress(session_id: UUID) -> bool:
@@ -4985,6 +5128,11 @@ async def _process_user_turn(
                 "requests, do not scan the network and do not guess Secrets; report "
                 "that the capability is unavailable and ask for a Retry."
             )
+            from app.core.mcp_gateway import mcp_access_prompt_hint
+
+            _access_hint = mcp_access_prompt_hint(mcp_bindings)
+            if _access_hint:
+                system_prompt = f"{system_prompt}\n\n{_access_hint}"
 
     # internal design notes Stage 1: the turn-start pin above puts HEAD
     # on the working branch (or on the work this dialogue already has open).
@@ -4998,6 +5146,14 @@ async def _process_user_turn(
         if not tool_touches_worktree(tool_name):
             return
         await ensure_worktree_branch(session, db, user_request=user_message_text)
+
+    # internal design notes R1: only an unbound agent
+    # dialogue (direct room on the Hub's model, or a group room) gets propose_task.
+    task_proposal_mode = await _propose_task_mode_for(session, agent_id, db)
+    # E4: the hint rides only with the tool, so a dialogue without it is never
+    # told to call something it does not have.
+    if task_proposal_mode:
+        system_prompt = f"{system_prompt}\n\n{propose_task_prompt_hint(task_proposal_mode)}"
 
     request_history = history
     if (_ws_available or mcp_bindings) and not plan_forced:
@@ -5051,6 +5207,7 @@ async def _process_user_turn(
             budget_used=session.tokens_in + session.tokens_out,
             before_tool=_pin_before_tool if _ws_available else None,
             tool_offer=dialogue_offer,
+            propose_task_mode=task_proposal_mode,
         )
     else:
         assembly = await _preflight_direct_user_request(
@@ -5061,6 +5218,7 @@ async def _process_user_turn(
             matrix_key=mk,
             agent_id=agent_id,
             db=db,
+            propose_task_mode=task_proposal_mode,
         )
         if assembly.rejected_reason:
             if assembly.rejected_reason == "session_budget" and uses_cumulative_limit():
@@ -5082,7 +5240,18 @@ async def _process_user_turn(
             db=db,
             agent_id=agent_id,
             request_id=session.id,
+            propose_task_mode=task_proposal_mode,
         )
+        # The plain path has no tool round-trip: a propose_task call ends the
+        # provider request. Save the draft here and ask once more for the reply
+        # text the workspace loop would have let the model write after it.
+        if result.tool_input is not None and result.tool_name == PROPOSE_TASK_TOOL_NAME:
+            result, request_history = await _finish_plain_propose_task(
+                session, result, history, request_history,
+                llm_config=llm_config, system_prompt=system_prompt,
+                matrix_key=mk, agent_id=agent_id, db=db,
+                propose_task_mode=task_proposal_mode,
+            )
 
     # Do not persist a late result or publish a reply after Stop/Pause closed
     # this row in another request.  This check covers non-workspace turns too.
@@ -5302,7 +5471,18 @@ async def _process_user_turn(
             db=db,
             agent_id=agent_id,
             request_id=session.id,
+            propose_task_mode=task_proposal_mode,
         )
+        if (
+            retry_result.tool_input is not None
+            and retry_result.tool_name == PROPOSE_TASK_TOOL_NAME
+        ):
+            retry_result, request_history = await _finish_plain_propose_task(
+                session, retry_result, history, request_history,
+                llm_config=llm_config, system_prompt=system_prompt,
+                matrix_key=mk, agent_id=agent_id, db=db,
+                propose_task_mode=task_proposal_mode,
+            )
         # Only use retry result if it produced something useful
         if retry_result.tool_input is not None or (retry_result.text or "").strip():
             result = retry_result

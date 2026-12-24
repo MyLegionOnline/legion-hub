@@ -23,6 +23,7 @@ from app.core.router import RouteDecision, SplitPart, parse_mentions, route_user
 from app.core.user_sessions import start_user_session, process_user_turn, turn_in_progress
 from app.core.path_contract import USERFILES_DIR, normalize_workspace_path, WorkspacePathError
 from app.schemas.task_change import TaskChangeActionRequest, TaskChangeProposal
+from app.schemas.task_proposal import TaskProposalReviseRequest
 
 router = APIRouter()
 
@@ -932,6 +933,161 @@ async def reject_task_change_session(
     )
 
     return {"status": "rejected", "proposal_id": str(proposal.proposal_id)}
+
+
+def _proposal_http_error(exc) -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail=exc.detail())
+
+
+async def _proposal_session(session_id: UUID, db: AsyncSession, current_user: User):
+    """The dialogue a task-proposal card belongs to, locked; closed dialogues allowed."""
+    session = await _get_session_for_action(session_id, db, current_user, require_open=False)
+    if getattr(session, "kind", None) != "user_agent_p2":
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "wrong_session_kind", "message": "Task proposals live in agent dialogues only"},
+        )
+    return session
+
+
+async def _room_work_refusal(room_id: UUID, db: AsyncSession) -> str | None:
+    """The quota / storage refusal that stops new work in the room, if any."""
+    from app.core import work_gates
+    from app.core.room_storage import room_storage_refusal
+
+    gate_refusal = await work_gates.work_refusal(room_id, db)
+    if gate_refusal is not None:
+        return gate_refusal.text
+    return await room_storage_refusal(room_id, db)
+
+
+@router.post("/sessions/{session_id}/task_proposals/{proposal_id}/approve", status_code=200)
+async def approve_task_proposal(
+    session_id: UUID,
+    proposal_id: UUID,
+    db: AsyncSession = Depends(get_session),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """Approve a propose_task card: create the task, archive the dialogue, start it.
+
+    internal design notes, E2. Idempotent: a repeated
+    click returns the task already created. Works after the dialogue closed.
+    """
+    from app.core.task_proposal import ProposalActionError, approve_proposal
+
+    session = await _proposal_session(session_id, db, current_user)
+    refusal = await _room_work_refusal(session.room_id, db)
+    if refusal is not None:
+        raise HTTPException(status_code=402, detail=refusal)
+    try:
+        return await approve_proposal(session, proposal_id, db)
+    except ProposalActionError as exc:
+        await db.rollback()
+        raise _proposal_http_error(exc) from exc
+
+
+@router.post("/sessions/{session_id}/task_proposals/{proposal_id}/reject", status_code=200)
+async def reject_task_proposal(
+    session_id: UUID,
+    proposal_id: UUID,
+    db: AsyncSession = Depends(get_session),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """Reject a propose_task card; nothing is created."""
+    from app.core.task_proposal import ProposalActionError, reject_proposal
+
+    session = await _proposal_session(session_id, db, current_user)
+    try:
+        return await reject_proposal(session, proposal_id, db)
+    except ProposalActionError as exc:
+        await db.rollback()
+        raise _proposal_http_error(exc) from exc
+
+
+@router.post("/sessions/{session_id}/task_proposals/{proposal_id}/edit", status_code=202)
+async def revise_task_proposal(
+    session_id: UUID,
+    proposal_id: UUID,
+    body: TaskProposalReviseRequest,
+    db: AsyncSession = Depends(get_session),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """Send the user's revision request into the dialogue; the agent answers with a new revision."""
+    from app.core.task_proposal import ProposalActionError, revision_request
+
+    session = await _proposal_session(session_id, db, current_user)
+    try:
+        draft, model_text = revision_request(session, proposal_id, body.text)
+    except ProposalActionError as exc:
+        await db.rollback()
+        raise _proposal_http_error(exc) from exc
+    if turn_in_progress(session.id):
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "busy", "message": "The agent is replying right now; wait for the reply and try again"},
+        )
+    refusal = await _room_work_refusal(session.room_id, db)
+    if refusal is not None:
+        await db.rollback()
+        raise HTTPException(status_code=402, detail=refusal)
+
+    shown = body.text.strip()
+    metadata = {
+        "kind": "task_proposal_revision",
+        "session_id": str(session.id),
+        "proposal_id": str(draft.proposal_id),
+    }
+    msg = Message(
+        room_id=session.room_id,
+        content=shown,
+        sender_user_id=current_user.id,
+        event_metadata=metadata,
+    )
+    db.add(msg)
+    await db.commit()
+    await manager.broadcast(
+        {
+            "type": "message",
+            "event_type": "MESSAGE",
+            "id": str(msg.id),
+            "room_id": str(session.room_id),
+            "sender_id": str(current_user.id),
+            "sender_type": "user",
+            "content": shown,
+            "timestamp": msg.timestamp.isoformat(),
+            "status": msg.status,
+            "task_id": None,
+            "metadata": metadata,
+        },
+        session.room_id,
+    )
+    asyncio.create_task(_bg_revise_proposal(session.id, model_text))
+    return {"status": "requested", "proposal_id": str(draft.proposal_id)}
+
+
+async def _bg_revise_proposal(session_id: UUID, model_text: str) -> None:
+    """Background: one dialogue turn carrying the user's revision request."""
+    _logger = logging.getLogger(__name__)
+    try:
+        async with _make_session()() as db:
+            from sqlalchemy.orm import selectin_polymorphic
+
+            from app.models.session import SESSION_SUBTYPES
+            from app.models.session.base import Session
+
+            res = await db.execute(
+                select(Session)
+                .where(Session.id == session_id)
+                .options(selectin_polymorphic(Session, SESSION_SUBTYPES))
+            )
+            session = res.scalars().first()
+            if not session or not session.is_open:
+                return
+            await process_user_turn(session, model_text, db)
+            await db.commit()
+    except Exception as exc:
+        _logger.exception("_bg_revise_proposal failed for session %s: %s", session_id, exc)
 
 
 async def _bg_resume_session(session_id: UUID) -> None:

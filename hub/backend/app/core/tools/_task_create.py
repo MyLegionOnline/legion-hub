@@ -95,6 +95,10 @@ class TaskCreateTool(Tool):
             except ValueError:
                 return f"Error: invalid depends_on entry {dep!r}"
 
+        refusal = await _self_review_refusal(ctx)
+        if refusal is not None:
+            return refusal
+
         await resource_lock(ctx.db, ctx.room_id)
 
         # One dialogue, one kind of work (core/dialogue_scope). A goal-less
@@ -214,6 +218,32 @@ class TaskCreateTool(Tool):
         if warnings:
             result["warnings"] = warnings
         return json.dumps(result, ensure_ascii=False)
+
+
+async def _self_review_refusal(ctx: ToolContext) -> str | None:
+    """Refuse ``task_create`` on the review side of a task its agent reviews itself.
+
+    internal design notes R4: in a direct room the agent that proposed a
+    task also reviews it. The schema is already withheld there; this stops a
+    model that calls the tool by name from creating work past the user's card.
+    """
+    if ctx.task_id is None or ctx.session_id is None:
+        return None
+    from app.models.session.base import Session
+    from app.models.task import TASK_ORIGIN_AGENT_PROPOSED, Task
+
+    task = await ctx.db.get(Task, ctx.task_id)
+    if task is None or getattr(task, "origin", None) != TASK_ORIGIN_AGENT_PROPOSED:
+        return None
+    session = await ctx.db.get(Session, ctx.session_id)
+    if getattr(session, "side", None) != "chat_master":
+        return None
+    if getattr(session, "agent_id", None) != task.assigned_agent_id:
+        return None
+    return (
+        "Error: task_create is not available while you review your own proposed task. "
+        "Mention further work in your verdict; the user can ask for a new task in the chat."
+    )
 
 
 async def _assignee_capability_warnings(ctx: ToolContext, task: Any) -> list[str]:

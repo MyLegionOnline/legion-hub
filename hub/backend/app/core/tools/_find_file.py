@@ -1,7 +1,8 @@
 """find_file tool — locate a file by name or glob pattern in the workspace (agent only).
 
 Strategy:
-1. If workspace container is running → exec `find <dir> -name <name> -maxdepth 6 -type f`
+1. If workspace container is running → exec `rg --files -g <name> <dir>`
+   (skips .gitignore'd trees such as node_modules, and .git)
 2. Fallback: walk workspace tree via file API, fnmatch on basename
 """
 from __future__ import annotations
@@ -95,12 +96,7 @@ async def _find_in_container(
     from app.core import workspaced_client as wsd
     from app.core.task_trees import tree_container_path
 
-    # Escape the name for shell safety — only allow safe glob characters
-    safe_name = name.replace("'", "")
-    cmd = [
-        "bash", "-c",
-        f"find {search_dir} -name '{safe_name}' -maxdepth 6 -type f 2>/dev/null | head -{_MAX_RESULTS}",
-    ]
+    cmd = rg_files_command(name, search_dir)
     try:
         result = await asyncio.wait_for(
             wsd.exec_in_workspace(rid, cmd, cwd="/workspace", timeout_sec=15),
@@ -112,14 +108,16 @@ async def _find_in_container(
     exit_code = result.get("exit_code", 2)
     stdout = result.get("stdout", "").strip()
 
-    if exit_code == 2:
-        return None  # exec error → fall back
+    # rg: 0 = found, 1 = none, 2 = error (partial output is still usable).
+    if exit_code not in (0, 1) and not (exit_code == 2 and stdout):
+        return None  # exec error / no rg → fall back
 
     if not stdout:
         return f"No files found matching {name!r}"
 
+    lines = stdout.splitlines()
     paths = []
-    for raw in stdout.splitlines():
+    for raw in lines[:_MAX_RESULTS]:
         value = raw.strip().replace("\\", "/")
         if tree and value.startswith(tree_container_path(tree) + "/"):
             value = value[len(tree_container_path(tree)) + 1 :]
@@ -129,11 +127,26 @@ async def _find_in_container(
             value = ""
         if value:
             paths.append(value)
-    truncated = len(paths) >= _MAX_RESULTS
+    truncated = len(lines) > _MAX_RESULTS
     out = "\n".join(paths)
     if truncated:
         out += f"\n[...showing first {_MAX_RESULTS} results — narrow search with dir= if needed]"
     return _truncate(out)
+
+
+def rg_files_command(name: str, search_dir: str) -> list[str]:
+    """argv listing files named ``name`` under ``search_dir`` with ripgrep.
+
+    No shell: the name and dir go to rg as plain arguments. .gitignore'd trees
+    (node_modules, target) are skipped, so the first results are project files.
+    """
+    from app.core.tools._grep import rg_base_flags
+
+    cmd = ["rg", "--files"] + rg_base_flags() + ["--max-depth", "6"]
+    if name != "*":
+        # A bare ``*`` whitelist would also match ignored directories.
+        cmd += ["-g", name]
+    return cmd + ["--", search_dir]
 
 
 async def _find_fallback(rid: str, name: str, tree: str | None = None) -> str:

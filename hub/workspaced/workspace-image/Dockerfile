@@ -9,6 +9,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
     ripgrep \
+    # jq: agents reach for it in bash to pull one key out of a large JSON
+    # file instead of reading the whole file into context.
+    jq \
     # A C toolchain: the agent has no root, so it cannot apt-get one later.
     # Without it cargo cannot link (Rust uses cc as the linker), and native
     # pip wheels / node-gyp builds fail — agents then burn whole sessions on

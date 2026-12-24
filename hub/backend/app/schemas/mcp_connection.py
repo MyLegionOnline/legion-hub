@@ -41,6 +41,8 @@ class McpConnectionStatusOut(BaseModel):
     # the wording from the room status contract.
     tools_count: int = 0
     tool_fingerprint: str | None = None
+    # MCP annotation hints per tool name, outside ``tools`` (access modes R4).
+    tool_annotations: dict[str, dict[str, bool]] = Field(default_factory=dict)
     checked_at: datetime | None = None
     expires_at: datetime | None = None
     ttl_seconds: int = 0
@@ -68,12 +70,29 @@ class McpAgentScopeOut(BaseModel):
     agent_ids: list[UUID] = Field(default_factory=list)
 
 
+class McpAccessModeOut(BaseModel):
+    """Access mode of one room MCP server (internal design notes R1).
+
+    ``ask`` → the server's own questions go to the person; ``confirm`` → risky
+    tools need approval before the call; ``trusted`` → questions are
+    auto-accepted and audited. No stored row is ``ask``.
+    """
+
+    mode: Literal["ask", "confirm", "trusted"] = "ask"
+
+
+class McpAccessModeIn(BaseModel):
+    mode: Literal["ask", "confirm", "trusted"]
+
+
 class McpAgentScopeIn(BaseModel):
     mode: Literal["all", "selected"]
     agent_ids: list[UUID] = Field(default_factory=list, max_length=200)
 
 
 __all__ = [
+    "McpAccessModeIn",
+    "McpAccessModeOut",
     "McpAgentScopeIn",
     "McpAgentScopeOut",
     "McpConnectionStatusOut",

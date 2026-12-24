@@ -1,21 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import json
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from app import account_keys, config, metrics, oauth_client, oauth_probe, server_terms, urlguard
+from app import account_keys, config, elicitation, metrics, oauth_client, oauth_probe, server_terms, urlguard
 from app.account_keys import Caller
 from app.cache import CatalogCache
 from app.market_client import MarketClient
@@ -24,6 +25,7 @@ from app.quota import verify_call_credits
 from app.schemas import (
     DiscoveryRequest,
     DiscoveryResponse,
+    ElicitationAnswer,
     ExecuteContext,
     ExecuteRequest,
     McpCustomConfig,
@@ -570,8 +572,11 @@ async def discover_tools(
             body.custom_config,
             upstream_authorization_value=upstream_token,
         )
-        raw_tools = await McpHttpClient(endpoint, token=token).tools()
+        client = McpHttpClient(endpoint, token=token)
+        raw_tools = await client.tools()
+        annotations = getattr(client, "last_annotations", None) or {}
         tools = normalize_tools(raw_tools)
+        tool_names = {tool["name"] for tool in tools}
         fingerprint = tools_fingerprint(tools)
         expires_at = checked_at + timedelta(seconds=60)
         logger.info("mcp_discovery outcome=success code=verified correlation_id=%s", correlation_id)
@@ -579,6 +584,7 @@ async def discover_tools(
             installed_item_id=body.installed_item_id,
             status="verified",
             tools=[ToolInfo.model_validate(tool) for tool in tools],
+            annotations={name: hints for name, hints in annotations.items() if name in tool_names},
             fingerprint=fingerprint,
             checked_at=checked_at,
             expires_at=expires_at,
@@ -687,7 +693,9 @@ async def list_tools(
             raise HTTPException(status_code=400, detail="custom_config must be valid JSON")
     item = await market.resolve(installed_item_id, market_item_id=market_item_id, slug=market_slug) if custom is None else {"slug": f"custom-{installed_item_id}", "isolation": "stateless"}
     endpoint, token = _endpoint_config(item, custom, upstream_authorization_value=upstream_token)
-    tools = await McpHttpClient(endpoint, token=token).tools()
+    client = McpHttpClient(endpoint, token=token)
+    tools = await client.tools()
+    annotations = getattr(client, "last_annotations", None) or {}
     normalized = [
         ToolInfo(
             name=str(tool.get("name", "")),
@@ -697,7 +705,12 @@ async def list_tools(
         for tool in tools
         if tool.get("name")
     ]
-    return ToolsResponse(installed_item_id=installed_item_id, tools=normalized)
+    names = {tool.name for tool in normalized}
+    return ToolsResponse(
+        installed_item_id=installed_item_id,
+        tools=normalized,
+        annotations={name: hints for name, hints in annotations.items() if name in names},
+    )
 
 
 def _mcp_result(response: Any) -> Any:
@@ -736,7 +749,7 @@ def _tenant_meta(user_id: str, room_id: str | None, account_id: str | None,
 
 
 async def _execute_for_account(body: ExecuteRequest, caller: Caller, room_id: str | None,
-                               correlation_id: str) -> Any:
+                               correlation_id: str, **elicit: Any) -> Any:
     """``/v1/execute`` for a self-hosted Hub: paid from the central wallet
     (payments plan §3.10). Reserve in Market → call the MCP → settle, or
     refund when the call never reached it or the tool reported an error."""
@@ -756,7 +769,7 @@ async def _execute_for_account(body: ExecuteRequest, caller: Caller, room_id: st
     upstream_timeout = _upstream_timeout_sec(item.get("slug"), body.tool, body.arguments)
     try:
         response = await McpHttpClient(endpoint, token=token, timeout_sec=upstream_timeout).call(
-            body.tool, body.arguments, meta=meta if isolation == "tenant_aware" else None,
+            body.tool, body.arguments, meta=meta if isolation == "tenant_aware" else None, **elicit,
         )
     except HTTPException as exc:
         if reserved:
@@ -781,6 +794,99 @@ async def _execute_for_account(body: ExecuteRequest, caller: Caller, room_id: st
     return result
 
 
+def _custom_runtime(custom_config: dict[str, Any] | None) -> bool:
+    """A ``managed_stdio`` server: Hub hands its verified bridge as ``runtime``."""
+    return isinstance(custom_config, dict) and isinstance(custom_config.get("runtime"), dict)
+
+
+_STREAM_DONE = object()
+
+
+def _ndjson(frame: dict[str, Any]) -> bytes:
+    return (json.dumps(frame, ensure_ascii=False, separators=(",", ":"), default=str) + "\n").encode("utf-8")
+
+
+def _streamed_execute(
+    *,
+    call_id: str,
+    user_id: str,
+    correlation_id: str,
+    run: Callable[..., Awaitable[Any]],
+    elicit: bool,
+) -> StreamingResponse:
+    """``/v1/execute`` with ``stream: true`` (internal design notes E1).
+
+    NDJSON frames: ``elicitation`` (a server's question; the Hub answers it at
+    ``POST /v1/execute/{call_id}/elicitations/{elicitation_id}``),
+    ``elicitation_declined`` (a question the Gateway answered itself: a form it
+    cannot relay, or no answer in time), ``heartbeat`` while waiting, and one
+    final ``result`` or ``error`` (``status_code`` + the same ``detail`` a plain
+    call would raise). Checks before the call still fail as HTTP errors.
+    """
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    opened: list[str] = []
+
+    async def on_elicitation(message: str, schema: dict[str, Any]) -> dict[str, Any]:
+        elicitation_id = uuid4().hex
+        pending = elicitation.registry.open(
+            call_id=call_id, elicitation_id=elicitation_id, user_id=user_id, schema=schema
+        )
+        opened.append(elicitation_id)
+        await queue.put({
+            "type": "elicitation",
+            "call_id": call_id,
+            "elicitation_id": elicitation_id,
+            "message": message,
+            "requestedSchema": schema,
+        })
+        try:
+            return await pending.future
+        finally:
+            elicitation.registry.close(call_id, elicitation_id)
+
+    def on_notice(notice: dict[str, Any]) -> None:
+        queue.put_nowait({"type": "elicitation_declined", "call_id": call_id, **notice})
+
+    async def frames():
+        task = asyncio.create_task(
+            run(on_elicitation=on_elicitation, on_notice=on_notice) if elicit else run()
+        )
+        task.add_done_callback(lambda _task: queue.put_nowait(_STREAM_DONE))
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=config.MCP_STREAM_HEARTBEAT_SEC)
+                except asyncio.TimeoutError:
+                    yield _ndjson({"type": "heartbeat"})
+                    continue
+                if item is _STREAM_DONE:
+                    break
+                yield _ndjson(item)
+            try:
+                result = task.result()
+            except HTTPException as exc:
+                yield _ndjson({"type": "error", "status_code": exc.status_code, "detail": exc.detail})
+            except Exception:
+                logger.exception("mcp_call outcome=error stream=1 correlation_id=%s", correlation_id)
+                yield _ndjson({
+                    "type": "error",
+                    "status_code": 502,
+                    "detail": {"code": "mcp_unreachable", "reached_upstream": False,
+                               "message": "MCP server is unavailable"},
+                })
+            else:
+                logger.info("mcp_call outcome=success stream=1 correlation_id=%s", correlation_id)
+                yield _ndjson({"type": "result", "result": result})
+        finally:
+            # The Hub went away mid-call: stop the upstream call with it.
+            if not task.done():
+                task.cancel()
+            for elicitation_id in opened:
+                elicitation.registry.close(call_id, elicitation_id)
+
+    return StreamingResponse(frames(), media_type="application/x-ndjson")
+
+
 @app.post("/v1/execute")
 async def execute(
     body: ExecuteRequest,
@@ -791,7 +897,18 @@ async def execute(
     request_correlation: str = Depends(caller_correlation_id),
 ) -> Any:
     user_id, room_id = identity
+    stream_call_id = str(body.call_id or uuid4())
     if caller.is_account:
+        if body.stream:
+            _catalog_only(caller, body.custom_config)
+
+            async def run_account(**elicit: Any) -> Any:
+                return await _execute_for_account(body, caller, room_id, request_correlation, **elicit)
+
+            return _streamed_execute(
+                call_id=stream_call_id, user_id=user_id, correlation_id=request_correlation,
+                run=run_account, elicit=True,
+            )
         return await _execute_for_account(body, caller, room_id, request_correlation)
     # Custom configs are supplied by Hub only after Hub has verified ownership
     # and room assignment; they are never resolved from a client-side catalog.
@@ -822,10 +939,54 @@ async def execute(
     )
     meta = _tenant_meta(user_id, room_id, request.headers.get(server_terms.ACCOUNT_HEADER) or None, body.context)
     upstream_timeout = _upstream_timeout_sec(item.get("slug"), body.tool, body.arguments)
-    response = await McpHttpClient(endpoint, token=token, timeout_sec=upstream_timeout).call(
-        body.tool,
-        body.arguments,
-        meta=meta if isolation == "tenant_aware" else None,
-    )
+
+    async def run(**elicit: Any) -> Any:
+        response = await McpHttpClient(endpoint, token=token, timeout_sec=upstream_timeout).call(
+            body.tool,
+            body.arguments,
+            meta=meta if isolation == "tenant_aware" else None,
+            **elicit,
+        )
+        return _mcp_result(response)
+
+    if body.stream:
+        # The stdio bridge (mcp_runner) drops a server's own requests, so a
+        # managed_stdio server is never told it may ask: the call would hang.
+        return _streamed_execute(
+            call_id=stream_call_id, user_id=user_id, correlation_id=request_correlation,
+            run=run, elicit=not _custom_runtime(body.custom_config),
+        )
+    result = await run()
     logger.info("mcp_call outcome=success correlation_id=%s", request_correlation)
-    return _mcp_result(response)
+    return result
+
+
+@app.post("/v1/execute/{call_id}/elicitations/{elicitation_id}")
+async def answer_elicitation(
+    body: ElicitationAnswer,
+    call_id: str = Path(..., max_length=64, pattern=r"^[A-Za-z0-9-]+$"),
+    elicitation_id: str = Path(..., max_length=64, pattern=r"^[A-Za-z0-9-]+$"),
+    caller: Caller = Depends(gateway_caller),
+    identity: tuple[str, str | None] = Depends(required_identity),
+) -> dict[str, str]:
+    """The Hub's answer to a server's question in a streamed ``/v1/execute``.
+
+    Only the user the call was made for may answer it; an unknown, finished or
+    someone else's question is the same 404.
+    """
+    user_id, _ = identity
+    pending = elicitation.registry.get(call_id, elicitation_id)
+    if pending is None or pending.user_id != user_id or pending.future.done():
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "elicitation_not_found", "message": "No such question is waiting for an answer"},
+        )
+    try:
+        result = elicitation.validate_answer(pending.schema, body.action, body.content)
+    except elicitation.ElicitationAnswerError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "elicitation_bad_answer", "message": str(exc)},
+        ) from exc
+    pending.future.set_result(result)
+    return {"status": "accepted"}

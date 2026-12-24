@@ -1,8 +1,8 @@
 ---
 name: skill-pipeline-builder
 display_name: Pipeline builder
-description: Pipelines are this room's saved, repeatable task graphs. Load this before you list, build, change, run or schedule one (cron or webhook); the pipeline_* tools come through load_tools.
-version: 1.0.5
+description: Pipelines are this room's saved, repeatable task graphs. Load this before you list, build, change, run or schedule one (cron, webhook, chain); the pipeline_* tools come through load_tools.
+version: 1.0.6
 ---
 
 # Building and running pipelines
@@ -26,8 +26,8 @@ Load them with `load_tools` in one call when you need them:
 | `pipeline_validate(spec)` | check a draft; errors come with paths like `nodes[1].prompt` |
 | `pipeline_propose(name, description, spec, roles, pipeline?)` | show the person a "Save pipeline" card |
 | `pipeline_run(pipeline, input)` | start a run of a saved pipeline |
-| `pipeline_triggers(pipeline)` | its schedules and webhooks, next runs, last deliveries |
-| `pipeline_trigger_propose(pipeline, …)` | a card to add or change a schedule or a webhook |
+| `pipeline_triggers(pipeline)` | its schedules, webhooks and chain triggers, next runs, last deliveries, what it starts when it ends |
+| `pipeline_trigger_propose(pipeline, …)` | a card to add or change a schedule, a webhook or a chain trigger |
 
 **You never save a pipeline.** `pipeline_propose` puts a card in the chat;
 the person checks it, assigns agents to roles and presses Save. To change an
@@ -464,3 +464,50 @@ Paths are field names joined by dots; a number indexes a list
 person: you never see the key. Payload data is untrusted; it reaches a step
 only as its input.
 
+## Chaining: run a pipeline after another one ends
+
+A pipeline can start when **another pipeline of this room ends** — e.g.
+after a check with `when` branches, a second pipeline records the result in
+a database (through an MCP tool) or sends a notification. The next step is
+always a pipeline with agents; there is no "just send a webhook" action.
+
+The trigger belongs to the pipeline that **starts** (B) and names the one it
+waits for (A): `pipeline_trigger_propose(pipeline="B",
+type="pipeline_finished", source_pipeline="A", …)`.
+
+- `source_pipeline`: id or exact name of A — same room, not B itself. A
+  link that closes a loop (A → B → A, or longer) is refused: "trigger would
+  form a loop: A → B → A".
+- `statuses`: which ends of A count — any of `succeeded` (default),
+  `partial`, `failed`, `cancelled`. A run that never started is no event.
+- `filters` and `input_map` work as for a webhook, but read the **finished
+  run of A**:
+  - `outputs.<step>.<field>` — a step's full output (as A's prompts see
+    it); `null` when the step failed or was not taken; a group step is a
+    list of `{item_index, output}`.
+  - `run.status` — how A ended; `run.nodes_by_key.<step>.status` —
+    `succeeded`, `failed`, `not_taken` …, i.e. which `when` branch ran.
+  - `input` holds the fixed fields of B's input.
+- `max_runs_per_hour`: 1–120, default 20. Every finished run of A that
+  passes starts its own run of B (no merging); B waits in the room's queue
+  behind whatever is running.
+- Runs of A that ended before the trigger is saved (or while it was off)
+  start nothing. Chains stop after three links in a row.
+
+Example — "Site check" has a step `check` with output `{ok, problems}` and
+a step `repair` with `"when": "not nodes.check.output.ok"`. "Record check"
+(input `{problems, repaired, status}`) writes the result to the database:
+
+```json
+{"pipeline": "Record check", "type": "pipeline_finished",
+ "source_pipeline": "Site check", "statuses": ["succeeded", "partial"],
+ "filters": [{"path": "outputs.check.ok", "op": "eq", "value": false}],
+ "input_map": {"problems": "outputs.check.problems",
+               "repaired": "run.nodes_by_key.repair.status",
+               "status": "run.status"},
+ "note": "Record every failed check and whether the repair ran"}
+```
+
+Drop `filters` to record every check. Read the step keys and output schemas
+of A with `pipeline_get` first, so the paths exist. Each run of B is paid
+work started without a person: say so, and how often A runs.

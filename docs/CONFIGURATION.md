@@ -63,6 +63,7 @@ encrypted with the keyring.
 | `LEGION_SOURCE_URL` | the public repository | The "Source code" link. If you run a modified Hub, point it at your source (AGPL-3.0 section 13) |
 | `LEGION_BROWSER_PREVIEW` | `false` | `true` opens apps started in a room in its Browser tab, at `http://svc-<id>.preview.localhost:<LEGION_PORT>`. Browsers resolve `*.localhost` themselves, so no DNS is needed, but only a browser on the Hub's machine can open these addresses. Needs v0.1.6 or newer. A preview on your own domain (wildcard DNS and certificate) is a compose change, see [BROWSER_SERVICES_REFERENCE.md](../hub/BROWSER_SERVICES_REFERENCE.md) section 7 |
 | `GIT_RUN_AS_WORKSPACE_USER` | `false` | `true` runs the room daemon's git as the workspace user instead of root and hands the room's files to that user on first use. A Pull from a local `file://` remote owned by another user is then refused by git's `safe.directory` check. Needs v0.1.7 or newer |
+| `ROOM_TASK_WORKTREES` | on | Each task works in its own git worktree under `.legion/wt/` in the room, so parallel tasks and a dialogue that writes files never switch the branch under each other. `0` switches back to one shared tree per room; keep it only to work around a problem, and report it. Tasks already started keep the mode they began in. Needs v0.1.15 or newer |
 | `MARKET_ENABLED` | `false` | See [Legion Market](#legion-market) |
 | `DOCKER_SOCKET` | `/var/run/docker.sock` | The socket the room daemon and MCP supervisor use |
 | `WORKSPACE_TMP_MB` | `512` | Size of `/tmp` in each room container |
@@ -227,6 +228,93 @@ local `main` up to date with the remote. If your working branch conflicts with
 the new `main`, the publication is not opened: the Git tab shows how many
 commits `main` on the remote has that your branch does not, with a **Pull**
 button. Pull, resolve the conflict, then publish again.
+
+## Tasks proposed by an agent
+
+While you talk to an agent, it may find work that does not belong in the
+conversation: a serious bug somewhere else, a refactoring, a follow-up feature.
+Instead of fixing it on the spot, the agent proposes a separate task with the
+`propose_task` tool. Nothing is created yet: the chat shows a card with the
+task's title, the problem, the context the agent found, the acceptance criteria
+and, in a group room, the assignee.
+
+- **Approve** creates the task on the board and starts it. The approved spec
+  and the conversation so far are attached to the task, so the agent who does
+  it sees why it exists.
+- **Revise** sends your remarks to the agent, which answers with a new version
+  of the card; the old one is greyed out.
+- **Reject** drops the proposal.
+
+You do not need to type "ok" in the chat. Pending cards stay clickable after
+the conversation is closed.
+
+Where the tool is offered:
+
+- in a **direct room** whose agent runs on a model provider. The task is done
+  and reviewed by the room's agent, and merged into the working branch like any
+  other task;
+- in a **direct conversation with an agent in a group room**, as long as the
+  conversation is not about an existing task. The agent may assign the task to
+  another agent of the room (not to ChatMaster), and ChatMaster reviews it.
+
+A direct room whose agent runs through the connector, conversations about an
+existing task, and ChatMaster conversations do not get the tool.
+
+The task starts from the room's working branch. It does not see changes the
+conversation has not merged yet, so the agent writes everything the task needs
+into the spec. When the room has no free slot, the task waits in the room
+queue. A conversation can have at most 3 approved and 3 pending proposals, and
+two proposals in one conversation cannot share a title.
+
+## MCP server access modes
+
+Every MCP server attached to a room has an **access mode**, set per server and
+per room (not per agent). Open the room's MCP panel, **All MCP servers**, press
+**Agents…** next to the server, and pick the mode under "Available to". The
+sidebar shows a **Confirm** or **Trusted** badge next to servers that are not in
+the default mode.
+
+| Mode | Before a call | When the server asks a question mid-call |
+|---|---|---|
+| **Ask** (default) | Nothing, as before | A card in the chat for you to answer |
+| **Confirm** | Risky tools need an approval first | Covered by that approval when it is a plain yes/no; otherwise asked like a risky call |
+| **Trusted** | Nothing | Accepted automatically; recorded in the room history |
+
+**Risky tools.** A tool is risky unless the server marks it read-only
+(`readOnlyHint: true`), and it is always risky when the server marks it
+destructive (`destructiveHint: true`). A server that sends no such hints has
+every tool treated as risky. These hints come from the server itself: the modes
+protect you from an agent's mistakes, not from a server that lies about its
+tools.
+
+**Who approves in Confirm.** When an agent works on a task in a group room, the
+room's ChatMaster decides with the task's spec in front of it: approve, deny,
+or hand the question to you. In a direct conversation, for ChatMaster's own
+calls, and whenever ChatMaster cannot decide, you get a card with **Allow**,
+**Allow All** and **Deny**. **Allow All** runs the call and switches this
+server in this room to Trusted; ChatMaster never does that.
+
+**Questions from the server.** An MCP server may stop in the middle of a call
+and ask for input (MCP "elicitation"), for example a confirmation before it
+changes a trading position. The Hub shows the question as a card with a form
+built from what the server asked for (text, numbers, yes/no, a choice from a
+list) and **Accept** / **Decline**. In Trusted mode the Hub accepts with the
+form's default values (a yes/no field without a default is answered yes); a
+required field it cannot fill on its own still comes to you as a card.
+
+Unanswered approvals and questions expire after about five minutes; the call
+then does not run, and the agent is told so and does not retry it in a loop.
+A refusal before the call costs nothing; a call that reached a paid Market
+server is billed as usual, even if you decline the server's question.
+
+Every decision is written to the room history: who decided (you, ChatMaster or
+the automatic answer), the server, the tool, the question and the answer. The
+call's arguments are not written there. Detaching a server from the room resets
+its mode to Ask.
+
+Not covered: the VPS server and MCP servers run from a local command keep their
+own policy (read-only / full / trusted). Servers run from a local command cannot
+ask questions mid-call yet.
 
 ## Legion Market
 

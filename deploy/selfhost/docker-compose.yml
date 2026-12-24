@@ -98,6 +98,8 @@ services:
       # Hub-wide settings (limits, registration, [[personal_mcp]]): config/legion.toml,
       # mounted at /etc/legion. The Hub starts without the file too (all defaults).
       LEGION_REGISTRATION: ${LEGION_REGISTRATION:-}
+      # Each task works in its own git worktree; 0 switches back to the room's shared tree.
+      ROOM_TASK_WORKTREES: ${ROOM_TASK_WORKTREES:-}
       # Server-wide [capacity]; empty = the file decides (no cap by default).
       LEGION_CAPACITY_MAX_WORKSPACES: ${LEGION_CAPACITY_MAX_WORKSPACES:-}
       LEGION_CAPACITY_MEMORY_MB: ${LEGION_CAPACITY_MEMORY_MB:-}

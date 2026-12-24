@@ -337,6 +337,8 @@ def merge_refusal(node: Any, state: Any) -> Optional[str]:
             return f"its goal is {entity.state}: a goal branch merges when the goal is finished."
         if entity is not None and entity.type == "session":
             return "a live session works on it."
+        if entity is not None and entity.type == "pipeline_run":
+            return f"its pipeline run is {entity.state}: the branch merges after the run finishes."
         return f"'{node.name}' cannot be merged from here."
     return None
 
@@ -361,6 +363,8 @@ async def merge_branch(
         return await _merge_task(room_id, UUID(entity.id), db, user_id=user_id)
     if node.kind == "goal" and entity is not None:
         return await _merge_goal(room_id, UUID(entity.id), db, state, user_id=user_id)
+    if node.kind == "pipeline" and entity is not None:
+        return await _merge_pipeline_run(room_id, UUID(entity.id), db)
     return await _merge_loose(room_id, node.name, db, state.flow.working_branch)
 
 
@@ -468,6 +472,21 @@ async def _merge_goal(
     if not result.get("ok"):
         raise BranchActionError(f"Goal merge failed: {result.get('error')}", status=502)
     return {"ok": True, "target": working, "detail": f"Goal '{goal.title}' merged into {working}."}
+
+
+async def _merge_pipeline_run(room_id: UUID, run_id: UUID, db) -> dict[str, Any]:
+    from app.core.pipelines import runs as engine
+    from app.core.pipelines.landing import ReviewError
+    from app.models.pipeline import PipelineRun
+
+    run = await db.get(PipelineRun, run_id)
+    if run is None or run.room_id != room_id:
+        raise BranchActionError("The pipeline run of this branch is gone.", status=404)
+    try:
+        target = await engine.merge_run_branch(run, db)
+    except ReviewError as exc:
+        raise BranchActionError(f"{exc}.") from None
+    return {"ok": True, "target": target, "detail": f"'{run.run_branch}' merged into {target}."}
 
 
 async def _merge_loose(room_id: UUID, name: str, db, working: str) -> dict[str, Any]:

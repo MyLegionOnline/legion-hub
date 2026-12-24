@@ -193,7 +193,9 @@ A run works on its own `pipeline/<name>-<id>` git branch; steps commit there
 without a review each. When every step has settled, the run gets one final
 review (`settings.final_review`, on by default) and merges into the room's
 working branch. A run with no file changes merges nothing; failed and
-cancelled runs keep their branch unmerged.
+cancelled runs keep their branch unmerged. The **Branches** window of the Git
+panel shows the run's status next to such a branch: merge it from there (the
+quick checks run first, and a conflict merges nothing) or delete it.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -217,8 +219,88 @@ The **Triggers** tab of a pipeline starts runs without a person:
   an input map from the payload, a delivery id for de-duplication and a rate
   limit are set per trigger. The tab shows the URL, the key (once) and a
   `curl` example.
+- **After another pipeline** — the pipeline starts when another pipeline of
+  the same room finishes. See below.
 
-Every run is paid work: agents' tokens, room hours and paid tools.
+Every run is paid work: agents' tokens, room hours and paid tools. A run
+started by a trigger is checked against the room's quota like any other.
+
+### After another pipeline
+
+A chain trigger belongs to the pipeline it starts (B) and names the pipeline
+it waits for (A). Each finished run of A that matches starts its own run of B;
+B then waits in the room queue like any other run.
+
+```json
+{"type": "pipeline_finished",
+ "config": {
+   "source_pipeline_id": "<id of Site check>",
+   "statuses": ["succeeded", "partial"],
+   "filters": [{"path": "outputs.check.ok", "op": "eq", "value": false}],
+   "input": {"channel": "ops"},
+   "input_map": {"problems": "outputs.check.problems",
+                 "source_status": "run.status",
+                 "repair_taken": "run.nodes_by_key.repair.status"},
+   "max_runs_per_hour": 20}}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `source_pipeline_id` | required | pipeline A: another live pipeline of this room |
+| `statuses` | `["succeeded"]` | which ends of A count: any of `succeeded`, `partial`, `failed`, `cancelled`. A run that never started (`skipped`) is never an event |
+| `filters` | none | conditions on the event, as for webhooks (`eq`, `in`, `exists`, `regex`); all must hold |
+| `input` | `{}` | B's input; checked against B's input schema on save when there is no `input_map` |
+| `input_map` | none | B's input fields taken from the event; a path that names nothing leaves its field unset |
+| `max_runs_per_hour` | 20 | runs of B this trigger may queue in an hour |
+
+The **event** is what `filters` and `input_map` read:
+
+```json
+{"run": {"pipeline": "Site check", "run_id": "…", "status": "succeeded",
+         "counts": {...}, "cost": {"usd": 0.006, "tokens": 41000},
+         "review": {"decision": "approved", "note": null}, "error": null,
+         "nodes_by_key": {"check":  {"status": "completed"},
+                          "repair": {"status": "not_taken", "reason": "when … was false"}}},
+ "outputs": {"check": {"ok": false, "problems": ["disk 95%"]},
+             "repair": null,
+             "articles": [{"item_index": 0, "output": {...}}]}}
+```
+
+- `run` is A's run report (status, times, counts, failures, cost, git,
+  review, branch, error) without its node list, plus `nodes_by_key`: every
+  top-level step's status (a task's state such as `completed` or `failed`,
+  or `skipped`, `cancelled`, `not_taken`), an approval step's `decision` and the reason of a step that
+  was skipped or not taken. A's input is not part of the event: a value B
+  needs from it has to come through a step's output.
+- `outputs` holds each step's full output as A's own prompts saw it: `null`
+  for a step that did not succeed or was not taken, a list of copies for a
+  group.
+- Paths start with `run.` or `outputs.`; a number picks a list element
+  (`outputs.articles.0.output.slug`).
+- An event over 64 KiB starts nothing; the trigger shows the error.
+
+Rules:
+
+- **No loops.** Saving a trigger that would close a loop in the room's
+  triggers (A → B → A, or A → A) fails with "trigger would form a loop: A → B
+  → A"; disabled triggers count. While running, a chain stops after
+  A → B → C → D: a fourth pipeline in a row is not started.
+- **Only new runs.** A new trigger, a changed source and a trigger switched
+  back on react only to runs of A that finish afterwards; runs that ended
+  while it was off are not replayed.
+- **Each event once.** Triggers are checked every few seconds; a restart
+  between A's end and B's start neither loses nor doubles B.
+- **When B cannot start**, because of the rate limit, an input that fails B's
+  schema, the room's quota or a chain too deep, that event is dropped. The
+  trigger shows the reason as its error, and the chat gets one short line.
+- **Archived source.** The trigger stays, starts nothing and shows "source
+  pipeline archived". Point it at another pipeline or delete it.
+
+In the Triggers tab the section is **After another pipeline**. Each trigger
+lists its source, the last event with links to A's run and the run it started,
+and its error. A pipeline that starts others shows "Runs next: B"; a run of B
+shows "after A" and links to A's run. ChatMaster can propose a chain trigger
+as a card that you save, and lists them with the pipeline's other triggers.
 
 ## Export and import
 

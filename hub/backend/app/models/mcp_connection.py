@@ -55,6 +55,13 @@ class McpConnectionSnapshot(SQLModel, table=True):
         sa_column=Column(JSON, nullable=False),
     )
     tool_fingerprint: Optional[str] = Field(default=None, max_length=128)
+    # MCP annotation hints per tool name (internal design notes
+    # R4). Deliberately outside ``tools_snapshot``: the fingerprint covers
+    # only the tools, so a changed hint never forces "Recheck required".
+    tool_annotations: Optional[dict[str, Any]] = Field(
+        default=None,
+        sa_column=Column(JSON, nullable=True),
+    )
     # Hash of the declarative endpoint/auth-binding identity.  It is never
     # exposed as a URL or secret and is used to reject stale verified rows.
     source_fingerprint: Optional[str] = Field(default=None, max_length=128)

@@ -967,6 +967,7 @@ async def _do_apply(
         "created_tasks": [],     # list[dict] populated after flush
         "reopened_goals": {},    # UUID -> str title
         "terminal_task_ids": set(),  # tasks that just reached a terminal state
+        "cancelled_task_ids": set(),  # cancelled by this session: their runs must stop
         "failed_task_ids": set(),    # tasks that just reached a failed/cancelled state
     }
 
@@ -1255,6 +1256,11 @@ async def _do_apply(
                     outcome["terminal_task_ids"].add(task.id)
                 elif new_state in TASK_FAILED_STATES:
                     outcome["failed_task_ids"].add(task.id)
+                    if (
+                        new_state == TaskState.CANCELLED
+                        and task.id != getattr(session, "task_id", None)
+                    ):
+                        outcome["cancelled_task_ids"].add(task.id)
             if upd.assigned_agent_id is not None:
                 task.assigned_agent_id = upd.assigned_agent_id
             task.updated_at = now
@@ -1272,6 +1278,7 @@ async def _do_apply(
             if task.goal_id:
                 outcome["touched_goal_ids"].add(task.goal_id)
             outcome["failed_task_ids"].add(task.id)
+            outcome["cancelled_task_ids"].add(task.id)
 
     # 8. File writes → workspace volume
     #    Stage 6: the volume is the single source of truth. Writes go through
@@ -1378,6 +1385,17 @@ async def apply_close_actions(
     for attempt in range(2):
         try:
             outcome = await _do_apply(session, filtered, db)
+
+            # A cancelled task's agent stops now, before anything below (a
+            # replacement task's dispatch included) can overlap with it.
+            for _cid in outcome.get("cancelled_task_ids", ()):
+                from app.core.task_runtime import stop_task_execution
+
+                _cancelled = await db.get(Task, _cid)
+                if _cancelled is not None:
+                    await stop_task_execution(
+                        _cancelled, "cancelled", db, exclude_session_id=session_id,
+                    )
 
             # Write agent file_writes to the workspace volume (post-commit).
             # The volume is the primary truth; the write auto-commits to git

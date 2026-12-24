@@ -347,6 +347,7 @@ def _render_archive(
     pending_plan: Optional[dict[str, Any]],
     attachments_dir: str,
     requirements_digest: str = "",
+    approved_spec: str = "",
 ) -> str:
     session_id = getattr(session, "id", "?")
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -356,6 +357,11 @@ def _render_archive(
         f"> **{header_id_label}:** {header_id}  ·  **Session:** {session_id}  ·  **{now}**",
         "",
     ]
+
+    if approved_spec:
+        # Demote the spec's own "## ..." headings under this section.
+        spec_body = re.sub(r"(?m)^## ", "### ", approved_spec.strip())
+        lines += ["## Approved task spec", "", spec_body, ""]
 
     if digest:
         lines += ["## Digest of agreed requirements", "", digest, ""]
@@ -510,13 +516,17 @@ async def archive_for_task(
     task_title: str = "",
     pending_plan: Optional[dict[str, Any]] = None,
     llm_config: Optional[dict[str, Any]] = None,
+    approved_spec: str = "",
 ) -> Optional[str]:
     """Materialize ``.legion/plans/task-{task_id}.md`` — user_cm_p1 / direct sessions.
 
     Stage 6 wires the call sites; the renderer is shared with ``archive_for_goal``.
+    ``approved_spec`` (markdown) is the spec the user approved on a
+    ``propose_task`` card; it gets its own section and is written even when
+    the dialogue journal is empty.
     """
     turns = await journal_read(session, db)
-    if not turns:
+    if not turns and not approved_spec:
         return None
     attachments, rewritten = _extract_attachments(turns)
     attachments_dir = f".legion/plans/task-{task_id}-attachments"
@@ -537,6 +547,7 @@ async def archive_for_task(
         pending_plan=pending_plan,
         attachments_dir=attachments_dir,
         requirements_digest=requirements_digest,
+        approved_spec=approved_spec,
     )
     return await _write_archive(
         room_id, f".legion/plans/task-{task_id}.md", attachments_dir, body, attachments

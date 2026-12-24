@@ -456,3 +456,30 @@ async def test_can_delete_flags_per_branch_kind():
     assert flat["spike/foo"].can_delete is True
     assert flat["task/91"].can_delete is False   # agent is running
     assert flat["task/92"].can_delete is True
+
+
+# ── test: pipeline run branches ───────────────────────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,stage,merged,action,can_delete", [
+    ("cancelled", None, False, "merge", True),
+    ("failed", None, False, "merge", True),
+    ("succeeded", None, True, "none", True),
+    ("running", None, False, "none", False),
+    ("waiting_review", "testing", False, "none", False),
+    ("waiting_review", "waiting", False, "merge", False),
+])
+async def test_pipeline_branch_action_follows_the_run(status, stage, merged, action, can_delete):
+    room = _room()
+    name = "pipeline/daily-1a2b3c4d"
+    run = SimpleNamespace(id=uuid4(), run_branch=name, status=status,
+                          state={"review": {"stage": stage}} if stage else {})
+    db = AsyncMock()
+    db.get = AsyncMock(return_value=room)
+    db.execute = _db_returning([], [], [], [run])  # tasks, goals, sessions, runs
+    listing = [{"name": name, "base": "dev", "merged": merged, "ahead": 2, "behind": 3}]
+    with patch.object(git_api.wsd, "list_workspace_branches", new_callable=AsyncMock, return_value=listing):
+        state = await git_api.build_git_state(room.id, db)
+    node = _flat_branches(state)[name]
+    assert (node.action, node.can_delete) == (action, can_delete)
+    assert (node.entity.type, node.entity.state) == ("pipeline_run", status)

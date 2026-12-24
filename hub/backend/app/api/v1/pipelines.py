@@ -23,11 +23,12 @@ Routes (prefix ``/api/v1/rooms``)::
     GET    /{room}/pipeline-runs/{run_id}          run + its tasks
     POST   /{room}/pipeline-runs/{run_id}/cancel   cancel a run
     POST   /{room}/pipeline-runs/{run_id}/review   approve / reject the final review (E4)
+    POST   /{room}/pipeline-runs/{run_id}/merge-branch  merge the run's branch (Git panel)
     POST   /{room}/pipelines/proposals/{msg}/save    save a ChatMaster proposal card (E7)
     POST   /{room}/pipelines/proposals/{msg}/dismiss dismiss it
     POST   /{room}/pipelines/schedule-preview      next fires of a cron schedule or rule (E8, E10)
-    GET    /{room}/pipelines/{id}/triggers         schedules of a template
-    POST   /{room}/pipelines/{id}/triggers         add a schedule
+    GET    /{room}/pipelines/{id}/triggers         schedules, webhooks, chain triggers of a template
+    POST   /{room}/pipelines/{id}/triggers         add one (cron / webhook / pipeline_finished)
     PATCH  /{room}/pipelines/{id}/triggers/{t}     change / enable / disable it
     DELETE /{room}/pipelines/{id}/triggers/{t}     delete it
     POST   /{room}/pipelines/{id}/triggers/{t}/rotate-secret  new webhook key (E9)
@@ -50,6 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.api import deps
+from app.core.pipelines import chain as pchain
 from app.core.pipelines import cron
 from app.core.pipelines import rule as prule
 from app.core.pipelines import runs as engine
@@ -60,6 +62,8 @@ from app.db.session import get_session
 from app.models.pipeline import (
     TRIGGER_CRON,
     TRIGGER_MANUAL,
+    TRIGGER_PIPELINE,
+    TRIGGER_PIPELINE_FINISHED,
     TRIGGER_WEBHOOK,
     PipelineDef,
     PipelineRole,
@@ -143,6 +147,9 @@ class TriggerCreate(BaseModel):
     input_map: Optional[dict] = None
     idempotency_path: Optional[str] = Field(default=None, max_length=200)
     max_runs_per_hour: Optional[int] = None
+    # pipeline_finished (chain triggers E2)
+    source_pipeline_id: Optional[str] = Field(default=None, max_length=64)
+    statuses: Optional[list] = None
 
 
 class TriggerUpdate(BaseModel):
@@ -156,9 +163,12 @@ class TriggerUpdate(BaseModel):
     input_map: Optional[dict] = None
     idempotency_path: Optional[str] = Field(default=None, max_length=200)
     max_runs_per_hour: Optional[int] = None
+    source_pipeline_id: Optional[str] = Field(default=None, max_length=64)
+    statuses: Optional[list] = None
 
 
 _WEBHOOK_FIELDS = ("auth", "filters", "input_map", "idempotency_path", "max_runs_per_hour", "input")
+_CHAIN_FIELDS = ("source_pipeline_id", "statuses", "filters", "input_map", "max_runs_per_hour", "input")
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +258,42 @@ async def _roles_out(pdef: PipelineDef, db: AsyncSession) -> dict[str, Optional[
     return {k: (str(v) if v else None) for k, v in sorted(bound.items())}
 
 
+def _run_source(run: PipelineRun) -> Optional[dict]:
+    if run.trigger_type != TRIGGER_PIPELINE:
+        return None
+    payload = run.trigger_payload or {}
+    return {
+        "pipeline_id": payload.get("source_pipeline_id"),
+        "pipeline_name": None,  # filled by _with_source_names
+        "run_id": payload.get("source_run_id"),
+        "status": payload.get("source_status"),
+        "trigger_id": payload.get("trigger_id"),
+        "depth": payload.get("depth"),
+    }
+
+
+async def _with_source_names(outs: list[dict], db: AsyncSession) -> list[dict]:
+    """Name the source pipeline of runs a chain trigger started (one query)."""
+    ids: set[UUID] = set()
+    for out in outs:
+        src = out.get("source")
+        if src and src.get("pipeline_id"):
+            try:
+                ids.add(UUID(str(src["pipeline_id"])))
+            except ValueError:
+                pass
+    if not ids:
+        return outs
+    names = {str(i): n for i, n in (
+        await db.execute(select(PipelineDef.id, PipelineDef.name).where(PipelineDef.id.in_(ids)))
+    ).all()}
+    for out in outs:
+        src = out.get("source")
+        if src:
+            src["pipeline_name"] = names.get(str(src.get("pipeline_id")))
+    return outs
+
+
 def _run_out(run: PipelineRun, *, name: Optional[str] = None) -> dict:
     state = run.state or {}
     return {
@@ -261,6 +307,8 @@ def _run_out(run: PipelineRun, *, name: Optional[str] = None) -> dict:
         "trigger_type": run.trigger_type,
         # E8: a scheduled run carries its trigger and scheduled time.
         "trigger_payload": run.trigger_payload,
+        # Chain triggers E2: the run whose end started this one.
+        "source": _run_source(run),
         "input": run.input,
         "idempotency_key": run.idempotency_key,
         "queued_at": run.queued_at,
@@ -295,7 +343,8 @@ def _task_out(task: Task) -> dict:
     }
 
 
-async def _def_out(pdef: PipelineDef, db: AsyncSession, *, with_spec: bool) -> dict:
+async def _def_out(pdef: PipelineDef, db: AsyncSession, *, with_spec: bool,
+                   downstream: Optional[dict[UUID, list[dict]]] = None) -> dict:
     out: dict[str, Any] = {
         "id": str(pdef.id),
         "room_id": str(pdef.room_id),
@@ -316,6 +365,12 @@ async def _def_out(pdef: PipelineDef, db: AsyncSession, *, with_spec: bool) -> d
         )
     ).scalars().first()
     out["last_run"] = _run_out(last, name=pdef.name) if last else None
+    if out["last_run"]:
+        await _with_source_names([out["last_run"]], db)
+    # Chain triggers E2: the pipelines this one's end starts.
+    if downstream is None:
+        downstream = await pchain.downstream(db, pdef.room_id)
+    out["downstream"] = downstream.get(pdef.id, [])
     if with_spec:
         version = await _version(pdef, pdef.current_version, db)
         out["spec"] = version.spec
@@ -381,7 +436,8 @@ async def list_pipelines(
     if not include_archived:
         q = q.where(PipelineDef.archived_at.is_(None))
     rows = (await db.execute(q.order_by(PipelineDef.name))).scalars().all()
-    return [await _def_out(p, db, with_spec=False) for p in rows]
+    links = await pchain.downstream(db, room_id)
+    return [await _def_out(p, db, with_spec=False, downstream=links) for p in rows]
 
 
 @router.post("/{room_id}/pipelines/validate")
@@ -600,7 +656,7 @@ async def list_pipeline_runs(
             .limit(max(1, min(limit, 200)))
         )
     ).scalars().all()
-    return [_run_out(r, name=pdef.name) for r in rows]
+    return await _with_source_names([_run_out(r, name=pdef.name) for r in rows], db)
 
 
 @router.get("/{room_id}/pipeline-runs")
@@ -617,7 +673,7 @@ async def list_room_runs(
     if status:
         q = q.where(PipelineRun.status == status)
     rows = (await db.execute(q.order_by(PipelineRun.queued_at.desc()).limit(max(1, min(limit, 200))))).all()
-    return [_run_out(run, name=name) for run, name in rows]
+    return await _with_source_names([_run_out(run, name=name) for run, name in rows], db)
 
 
 async def _run(room_id: UUID, run_id: UUID, db: AsyncSession) -> PipelineRun:
@@ -638,6 +694,7 @@ async def get_run(
     run = await _run(room_id, run_id, db)
     pdef = await db.get(PipelineDef, run.def_id)
     out = _run_out(run, name=pdef.name if pdef else None)
+    await _with_source_names([out], db)
     out["tasks"] = [_task_out(t) for t in await engine.run_tasks(run.id, db)]
     return out
 
@@ -653,7 +710,7 @@ async def cancel_run(
     run = await _run(room_id, run_id, db)
     run = await engine.cancel_run(run, db)
     pdef = await db.get(PipelineDef, run.def_id)
-    return _run_out(run, name=pdef.name if pdef else None)
+    return (await _with_source_names([_run_out(run, name=pdef.name if pdef else None)], db))[0]
 
 
 @router.post("/{room_id}/pipeline-runs/{run_id}/review")
@@ -680,7 +737,27 @@ async def review_run(
             detail={"code": exc.code, "message": str(exc), **exc.extra},
         )
     pdef = await db.get(PipelineDef, run.def_id)
-    return _run_out(run, name=pdef.name if pdef else None)
+    return (await _with_source_names([_run_out(run, name=pdef.name if pdef else None)], db))[0]
+
+
+@router.post("/{room_id}/pipeline-runs/{run_id}/merge-branch")
+async def merge_run_branch(
+    room_id: UUID,
+    run_id: UUID,
+    db: AsyncSession = Depends(get_session),
+    current_user: User = Depends(deps.get_current_user),
+):
+    """The Git panel's merge button on a ``pipeline/…`` branch: approves a run
+    waiting for its final review, or merges the kept branch of a finished one."""
+    from app.core.pipelines.landing import ReviewError
+
+    await _member(room_id, current_user, db)
+    run = await _run(room_id, run_id, db)
+    try:
+        target = await engine.merge_run_branch(run, db)
+    except ReviewError as exc:
+        raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc), **exc.extra})
+    return {"ok": True, "target": target}
 
 
 # ---------------------------------------------------------------------------
@@ -841,10 +918,47 @@ async def schedule_preview(
             "next_fires": [ptriggers._iso(t) for t in fires]}
 
 
-def _trigger_out(trig: PipelineTrigger, pdef: PipelineDef) -> dict:
+async def _trigger_out(trig: PipelineTrigger, pdef: PipelineDef, db: AsyncSession) -> dict:
     if trig.type == TRIGGER_WEBHOOK:
         return pwebhooks.webhook_out(trig, pdef.room_id)
+    if trig.type == TRIGGER_PIPELINE_FINISHED:
+        source_id = pchain._uuid((trig.config or {}).get("source_pipeline_id"))
+        source = await db.get(PipelineDef, source_id) if source_id else None
+        if source is not None and source.room_id != pdef.room_id:
+            source = None
+        return pchain.chain_out(trig, source)
     return ptriggers.trigger_out(trig)
+
+
+async def _chain_config(pdef: PipelineDef, raw: dict, db: AsyncSession, *,
+                        trigger_id: Optional[UUID] = None, check_source: bool = True) -> dict:
+    """The config of a chain trigger of *pdef*: valid, its source a live
+    pipeline of the same room (R1), and closing no loop (R4 a)."""
+    try:
+        config = pchain.normalize_config(raw, def_id=pdef.id)
+    except pchain.ChainConfigError as exc:
+        raise HTTPException(status_code=422, detail={"message": "The trigger is not valid",
+                                                      "errors": exc.errors})
+    source_id = UUID(config["source_pipeline_id"])
+    if check_source:
+        source = await db.get(PipelineDef, source_id)
+        if source is None or source.room_id != pdef.room_id or source.archived_at is not None:
+            raise HTTPException(status_code=422, detail={
+                "message": "The trigger is not valid",
+                "errors": ["source_pipeline_id: no such pipeline in this room"],
+            })
+    looped = await pchain.loop_error(db, pdef.room_id, source_id, pdef.id, exclude_trigger_id=trigger_id)
+    if looped is not None:
+        message, loop = looped
+        raise HTTPException(status_code=422, detail={
+            "message": "The trigger would form a loop",
+            "errors": [message],
+            "loop": [str(i) for i in loop],
+        })
+    # Without input_map every run gets the static input: check it now.
+    if not config["input_map"]:
+        await _check_trigger_input(pdef, config["input"], db)
+    return config
 
 
 def _webhook_config(raw: dict) -> dict:
@@ -884,7 +998,7 @@ async def list_triggers(
             .order_by(PipelineTrigger.created_at)
         )
     ).scalars().all()
-    return [_trigger_out(t, pdef) for t in rows]
+    return [await _trigger_out(t, pdef, db) for t in rows]
 
 
 @router.post("/{room_id}/pipelines/{pipeline_id}/triggers", status_code=201)
@@ -906,8 +1020,10 @@ async def _create_trigger(pdef: PipelineDef, body: TriggerCreate, current_user: 
                           db: AsyncSession, *, source_ip: Optional[str] = None) -> dict:
     """A new trigger (the Triggers tab, or a ChatMaster proposal the person saved)."""
     room_id = pdef.room_id
-    if body.type not in (TRIGGER_CRON, TRIGGER_WEBHOOK):
-        raise HTTPException(status_code=422, detail="A trigger is a cron schedule or a webhook")
+    if body.type not in (TRIGGER_CRON, TRIGGER_WEBHOOK, TRIGGER_PIPELINE_FINISHED):
+        raise HTTPException(status_code=422, detail=(
+            "A trigger is a cron schedule, a webhook or pipeline_finished"
+        ))
     count = (
         await db.execute(
             select(func.count()).select_from(PipelineTrigger).where(PipelineTrigger.def_id == pdef.id)
@@ -934,10 +1050,25 @@ async def _create_trigger(pdef: PipelineDef, body: TriggerCreate, current_user: 
         db.add(trig)
         await db.commit()
         await db.refresh(trig)
-        out = _trigger_out(trig, pdef)
+        out = await _trigger_out(trig, pdef, db)
         # Shown once: the Hub keeps only the encrypted copy.
         out["secret"] = secret
         return out
+
+    if body.type == TRIGGER_PIPELINE_FINISHED:
+        if body.cron is not None or body.rule is not None:
+            raise HTTPException(status_code=422, detail="A pipeline_finished trigger has no schedule")
+        config = await _chain_config(pdef, body.model_dump(include=set(_CHAIN_FIELDS)), db)
+        # The cursor starts at created_at: runs of the source that finished
+        # before the trigger existed start nothing (R6).
+        trig = PipelineTrigger(
+            def_id=pdef.id, type=TRIGGER_PIPELINE_FINISHED, config=config,
+            enabled=body.enabled, created_by=current_user.id,
+        )
+        db.add(trig)
+        await db.commit()
+        await db.refresh(trig)
+        return await _trigger_out(trig, pdef, db)
 
     # R17: the zone is the saving user's setting at the time of saving.
     tz_name = current_user.timezone or "UTC"
@@ -975,7 +1106,30 @@ async def _update_webhook(pdef: PipelineDef, trig: PipelineTrigger, body: Trigge
     db.add(trig)
     await db.commit()
     await db.refresh(trig)
-    return _trigger_out(trig, pdef)
+    return await _trigger_out(trig, pdef, db)
+
+
+async def _update_chain(pdef: PipelineDef, trig: PipelineTrigger, body: TriggerUpdate,
+                        db: AsyncSession) -> dict:
+    current = pchain.config_from(trig)
+    changed = {k: getattr(body, k) for k in _CHAIN_FIELDS if k in body.model_fields_set}
+    now = datetime.now(timezone.utc)
+    if changed:
+        new_source = "source_pipeline_id" in changed and \
+            str(changed["source_pipeline_id"] or "").strip() != str(current["source_pipeline_id"])
+        config = await _chain_config(pdef, {**current, **changed}, db,
+                                     trigger_id=trig.id, check_source=new_source)
+        trig.config = config
+        trig.last_error = None
+        if new_source:
+            pchain.retarget(trig, now)
+    if body.enabled is not None:
+        pchain.set_enabled(trig, body.enabled, now)
+    trig.updated_at = now
+    db.add(trig)
+    await db.commit()
+    await db.refresh(trig)
+    return await _trigger_out(trig, pdef, db)
 
 
 @router.patch("/{room_id}/pipelines/{pipeline_id}/triggers/{trigger_id}")
@@ -1000,6 +1154,10 @@ async def _update_trigger(pdef: PipelineDef, trig: PipelineTrigger, body: Trigge
         if body.cron is not None or body.rule is not None:
             raise HTTPException(status_code=422, detail="A webhook has no schedule")
         return await _update_webhook(pdef, trig, body, db)
+    if trig.type == TRIGGER_PIPELINE_FINISHED:
+        if body.cron is not None or body.rule is not None:
+            raise HTTPException(status_code=422, detail="A pipeline_finished trigger has no schedule")
+        return await _update_chain(pdef, trig, body, db)
     config = dict(trig.config or {})
     now = datetime.now(timezone.utc)
     reschedule = False
@@ -1061,7 +1219,7 @@ async def rotate_webhook_secret(
     db.add(trig)
     await db.commit()
     await db.refresh(trig)
-    out = _trigger_out(trig, pdef)
+    out = await _trigger_out(trig, pdef, db)
     out["secret"] = secret
     return out
 

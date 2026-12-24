@@ -88,6 +88,11 @@ def expire(question_id: str) -> None:
         )
 
 
+def get(question_id: str) -> "PendingQuestion | None":
+    """The pending question, if it is still waiting (no side effects)."""
+    return _PENDING.get(question_id)
+
+
 def pending_question_for_session(session_id: UUID) -> str | None:
     """The question this session is waiting on, if any."""
     for question_id, pq in _PENDING.items():

@@ -40,7 +40,7 @@ from app.core.secrets.lease import ManagedMcpSecretLeaseService, SecretLeaseErro
 from app.core.secrets.room_secrets import EnvironmentLocked
 from app.core.secrets.store import PostgresEncryptedSecretStore, SecretStoreError
 from app.db.session import get_session
-from app.models.market import RoomMcpScope, RoomMcpServer, UserInstalledItem
+from app.models.market import RoomMcpAccess, RoomMcpScope, RoomMcpServer, UserInstalledItem
 from app.models.personal_mcp import PersonalMcpEvent, PersonalMcpImportPreview, PersonalMcpRuntime
 from app.models.room import Room
 from app.models.secret import (
@@ -1285,6 +1285,7 @@ async def _finish_runtime_delete(
     item.status = "disabled"
     await db.execute(delete(RoomMcpServer).where(RoomMcpServer.user_installed_item_id == runtime.installed_item_id))
     await db.execute(delete(RoomMcpScope).where(RoomMcpScope.user_installed_item_id == runtime.installed_item_id))
+    await db.execute(delete(RoomMcpAccess).where(RoomMcpAccess.user_installed_item_id == runtime.installed_item_id))
     await db.execute(
         delete(SecretBinding).where(
             SecretBinding.owner_id == owner_id,
@@ -1457,6 +1458,13 @@ async def detach_personal_mcp_from_room(
         delete(RoomMcpScope).where(
             RoomMcpScope.room_id == room_id,
             RoomMcpScope.user_installed_item_id == runtime.installed_item_id,
+        )
+    )
+    # ...and from the "ask" access mode (internal design notes R1).
+    await db.execute(
+        delete(RoomMcpAccess).where(
+            RoomMcpAccess.room_id == room_id,
+            RoomMcpAccess.user_installed_item_id == runtime.installed_item_id,
         )
     )
     await db.commit()

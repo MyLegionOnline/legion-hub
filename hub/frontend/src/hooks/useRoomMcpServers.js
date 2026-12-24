@@ -9,6 +9,7 @@ import {
 } from '../api/mcp';
 import { notifyRoomMcpChanged, onRoomMcpChanged } from '../lib/roomMcp';
 import { onRoomAgentsChanged } from '../lib/roomAgents';
+import { DEFAULT_MCP_ACCESS_MODE, parseAccessMode, tm } from '../lib/mcpAccess';
 
 // Sort groups (internal design notes §5.1): what needs
 // the user's action first, then what agents can use, then the rest — so the
@@ -78,6 +79,8 @@ export function useRoomMcpServers(roomId, token) {
   const [personalItems, setPersonalItems] = useState([]);
   const [assignedIds, setAssignedIds] = useState([]);
   const [scopes, setScopes] = useState({});
+  // internal design notes E5: ask / confirm / trusted per server in this room.
+  const [accessModes, setAccessModes] = useState({});
   const [loaded, setLoaded] = useState(false);
   const [busyId, setBusyId] = useState(null);
   const [error, setError] = useState('');
@@ -102,6 +105,7 @@ export function useRoomMcpServers(roomId, token) {
       setPersonalItems(personalRows);
       setAssignedIds(assignedRows.map(item => item.id));
       setScopes(Object.fromEntries(assignedRows.map(item => [item.id, item.agent_scope || DEFAULT_SCOPE])));
+      setAccessModes(Object.fromEntries(assignedRows.map(item => [item.id, parseAccessMode(item.access_mode)])));
       setLoaded(true);
     }).catch(() => { if (seq === loadSeq.current) setError('Could not load MCP servers.'); });
   }, [roomId, token]);
@@ -170,6 +174,8 @@ export function useRoomMcpServers(roomId, token) {
       setAssignedIds(current => assigned ? current.filter(id => id !== item.id) : [...current, item.id]);
       // Detaching drops the scope server-side; re-attaching starts from "all".
       setScopes(current => ({ ...current, [item.id]: DEFAULT_SCOPE }));
+      // ...and the access mode: a re-attached server starts from Ask.
+      setAccessModes(current => ({ ...current, [item.id]: DEFAULT_MCP_ACCESS_MODE }));
       notifyRoomMcpChanged(roomId);
     } catch (errorValue) {
       setError(errorValue.message || 'Could not update the room MCP servers.');
@@ -201,16 +207,42 @@ export function useRoomMcpServers(roomId, token) {
     } finally { setBusyId(null); }
   };
 
+  /** PUT the server's access mode in this room; resolves true on success. */
+  const saveAccessMode = async (item, mode) => {
+    setBusyId(item.id); setError('');
+    try {
+      const response = await fetch(`/api/v1/rooms/${roomId}/mcp-servers/${item.id}/access`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      if (!response.ok) {
+        throw new Error(await errorMessage(response, response.status === 409 ? tm('modeNotAttached') : tm('modeSaveFailed')));
+      }
+      const saved = await response.json();
+      setAccessModes(current => ({ ...current, [item.id]: parseAccessMode(saved) }));
+      notifyRoomMcpChanged(roomId);
+      return true;
+    } catch (errorValue) {
+      setError(errorValue.message || tm('modeSaveFailed'));
+      return false;
+    } finally { setBusyId(null); }
+  };
+
   const rows = useMemo(() => {
     const all = [...personalItems, ...items];
     return all
       .map(item => {
         const assigned = assignedIds.includes(item.id);
-        return { item, assigned, scope: scopes[item.id] || DEFAULT_SCOPE, view: describeMcpItem(item, assigned) };
+        return {
+          item, assigned, scope: scopes[item.id] || DEFAULT_SCOPE,
+          accessMode: accessModes[item.id] || DEFAULT_MCP_ACCESS_MODE,
+          view: describeMcpItem(item, assigned),
+        };
       })
       .sort((a, b) => a.view.group - b.view.group
         || String(a.item.name || '').localeCompare(String(b.item.name || ''), undefined, { sensitivity: 'base' }));
-  }, [items, personalItems, assignedIds, scopes]);
+  }, [items, personalItems, assignedIds, scopes, accessModes]);
 
-  return { rows, loaded, busyId, error, setError, toggle, startManaged, verifyLink, loginLink, saveScope };
+  return { rows, loaded, busyId, error, setError, toggle, startManaged, verifyLink, loginLink, saveScope, saveAccessMode };
 }

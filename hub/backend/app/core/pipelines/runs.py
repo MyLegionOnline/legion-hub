@@ -714,7 +714,10 @@ async def _materialize(run: PipelineRun, spec: dict, tasks: list[Task], db: Asyn
                         _set_node(state, key, NODE_NOT_TAKEN, reason=f"when {expr.text} was false")
                         progress = True
                         continue
-            dep_ids = [str(t.id) for t in dep_tasks]
+            # Several deps can resolve to the same task (two not-taken nodes
+            # over one upstream); one edge per task, or task_dependency's
+            # primary key fails and the run never moves on.
+            dep_ids = list(dict.fromkeys(str(t.id) for t in dep_tasks))
 
             triples: list[tuple[str | None, list[str], Task]] = []
             if node.get("type") == pspec.NODE_GROUP:
@@ -806,6 +809,25 @@ def _context(
         group_outputs=group_outputs,
         not_taken=not_taken,
     )
+
+
+def node_outputs(run: PipelineRun, spec: dict, tasks: list[Task]) -> dict[str, Any]:
+    """Every top-level node's output as a prompt of the run would read it.
+
+    None for a node that did not succeed or was not taken; a group gives
+    ``[{"item_index", "output"}, ...]`` of its copies. Used by the chain
+    trigger's event (core/pipelines/chain.py).
+    """
+    ctx = _context(run, spec, tasks)
+    out: dict[str, Any] = {}
+    for key, node in pspec.top_nodes(spec).items():
+        if node.get("type") == pspec.NODE_GROUP:
+            out[key] = ctx.group_outputs(key)
+        elif ctx.not_taken(key):
+            out[key] = None
+        else:
+            out[key] = ctx.node_output(key)
+    return out
 
 
 async def _render_context(task: Task, run: PipelineRun, spec: dict, db: AsyncSession) -> RenderContext:
@@ -1398,6 +1420,25 @@ async def resolve_review(
     await advance_room_queue(run.room_id, db)
     await db.refresh(run)
     return run
+
+
+async def merge_run_branch(run: PipelineRun, db: AsyncSession) -> str:
+    """The Git panel's merge button on a run's branch; returns the target branch.
+
+    A run waiting for its final review is approved (never merged around the
+    review); the kept branch of a finished run is merged with the quick checks.
+    Raises :class:`landing.ReviewError` when nothing was merged.
+    """
+    from app.core.branch_reconcile import reconcile_after_git_change
+    from app.core.room_git_flow import room_working_branch
+
+    if run.status == RUN_WAITING_REVIEW:
+        target = await room_working_branch(run.room_id, db)
+        await resolve_review(run, db, decision="approve")
+    else:
+        target = await landing.merge_kept_branch(run, db)
+    await reconcile_after_git_change(run.room_id, db)
+    return target
 
 
 async def reconcile_pipeline_runs(db: AsyncSession) -> None:

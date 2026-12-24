@@ -38,7 +38,7 @@ from app.core.mcp_discovery import (
     mcp_connection_status,
     verify_mcp_connection,
 )
-from app.schemas.mcp_connection import McpAgentScopeOut, McpConnectionStatusOut, McpRoomBindingOut
+from app.schemas.mcp_connection import McpAccessModeOut, McpAgentScopeOut, McpConnectionStatusOut, McpRoomBindingOut
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +96,9 @@ class InstalledItemOut(BaseModel):
     # Only on GET /rooms/{id}/mcp-servers: who in that room gets the server
     # (internal design notes §3.5).
     agent_scope: McpAgentScopeOut | None = None
+    # Only on GET /rooms/{id}/mcp-servers: the server's access mode in that
+    # room (internal design notes R1).
+    access_mode: McpAccessModeOut | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -107,6 +110,7 @@ def _as_out(
     mcp_status: McpConnectionStatusOut | None = None,
     room_bindings: list[McpRoomBindingOut] | None = None,
     agent_scope: McpAgentScopeOut | None = None,
+    access_mode: McpAccessModeOut | None = None,
 ) -> InstalledItemOut:
     """Keep custom_config private: it can contain bearer tokens or API keys."""
     config = item.custom_config or {}
@@ -153,6 +157,7 @@ def _as_out(
         mcp_status=mcp_status,
         room_bindings=room_bindings or [],
         agent_scope=agent_scope,
+        access_mode=access_mode,
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
@@ -926,6 +931,101 @@ async def mcp_oauth_status(
     return OAuthStatusOut(status="error", error_code=flow.error_code)
 
 
+def _link_auth_mode(config: dict[str, Any]) -> str:
+    auth = config.get("auth")
+    return str(auth.get("mode") or "none") if isinstance(auth, dict) else "none"
+
+
+async def _reset_link_auth_on_edit(
+    db: AsyncSession,
+    item: UserInstalledItem,
+    old_config: dict[str, Any],
+    new_config: dict[str, Any],
+) -> dict[str, Any]:
+    """Drop sign-in state that no longer matches an edited link MCP.
+
+    An OAuth login is issued for one resource URL: changing the URL, or
+    switching away from OAuth, removes its tokens and leaves only the seed
+    ``auth: {mode: "oauth"}`` so the card asks to sign in again. Switching to
+    no authorization unbinds the Bearer header, so no stale token is sent.
+    """
+
+    old_mode = _link_auth_mode(old_config)
+    new_mode = _link_auth_mode(new_config)
+    # An OAuth token is issued for one resource, the URL itself (RFC 8707).
+    same_url = str(old_config.get("url") or "") == str(new_config.get("url") or "")
+    purposes: set[SecretPurpose] = set()
+    if new_mode == old_mode != "none" and (same_url or new_mode == "bearer"):
+        # The browser never sees the stored auth block (issuer, client_ref…),
+        # so an edit only names the mode; keep what complete_login wrote.
+        new_config = {**new_config, "auth": old_config["auth"]}
+    elif old_mode == "oauth":
+        # A manual client's secret stays: McpOAuthClient (per issuer) points at it.
+        purposes |= {SecretPurpose.MCP_AUTH_HEADER, SecretPurpose.MCP_OAUTH_REFRESH}
+        if new_mode == "oauth":
+            new_config = {**new_config, "auth": {"mode": "oauth", "needs_reauth": False}}
+    elif old_mode != "oauth" and new_mode == "oauth":
+        purposes.add(SecretPurpose.MCP_AUTH_HEADER)
+        new_config = {**new_config, "auth": {"mode": "oauth", "needs_reauth": False}}
+    if new_mode == "none":
+        purposes.add(SecretPurpose.MCP_AUTH_HEADER)
+    if purposes:
+        await db.execute(
+            delete(SecretBinding).where(
+                SecretBinding.owner_id == item.user_id,
+                SecretBinding.resource_type == SecretResourceType.INSTALLED_MCP,
+                SecretBinding.resource_id == item.id,
+                SecretBinding.purpose.in_(purposes),
+            )
+        )
+    return new_config
+
+
+class LinkMcpSettingsOut(BaseModel):
+    name: str
+    url: str
+    auth_mode: Literal["none", "bearer", "oauth"]
+    bearer_secret_id: UUID | None = None
+
+
+@router.get("/{user_installed_item_id}/link-settings", response_model=LinkMcpSettingsOut)
+async def get_link_mcp_settings(
+    user_installed_item_id: UUID,
+    db: AsyncSession = Depends(get_session),
+    current_user: User = Depends(deps.get_current_user),
+) -> LinkMcpSettingsOut:
+    """The owner's own URL and auth mode, for the edit form only.
+
+    The list responses keep custom_config private; this owner-only read
+    returns just the URL the owner typed and the auth shape, never a token.
+    """
+
+    item = await db.get(UserInstalledItem, user_installed_item_id)
+    if item is None or item.user_id != current_user.id or not is_http_link(item):
+        raise HTTPException(status_code=404, detail="Installed item not found")
+    config = item.custom_config or {}
+    mode = _link_auth_mode(config)
+    bearer_secret_id = None
+    if mode != "oauth":
+        bearer_secret_id = await db.scalar(
+            select(SecretBinding.secret_id).where(
+                SecretBinding.owner_id == current_user.id,
+                SecretBinding.resource_type == SecretResourceType.INSTALLED_MCP,
+                SecretBinding.resource_id == item.id,
+                SecretBinding.purpose == SecretPurpose.MCP_AUTH_HEADER,
+            ).limit(1)
+        )
+        # Items bound through "Update Secret" carry no auth block but do send a Bearer.
+        if bearer_secret_id is not None:
+            mode = "bearer"
+    return LinkMcpSettingsOut(
+        name=item.name,
+        url=str(config.get("url") or ""),
+        auth_mode=mode if mode in {"none", "bearer", "oauth"} else "none",
+        bearer_secret_id=bearer_secret_id,
+    )
+
+
 @router.patch("/{user_installed_item_id}", response_model=InstalledItemOut)
 async def update_user_installed_item(
     user_installed_item_id: UUID,
@@ -942,6 +1042,8 @@ async def update_user_installed_item(
         if item.type != "mcp":
             raise HTTPException(status_code=422, detail="Only MCP items accept custom_config")
         new_config = _validate_custom_mcp_config(body.custom_config)
+        if new_config != (item.custom_config or {}) and is_http_link(item) and new_config.get("url"):
+            new_config = await _reset_link_auth_on_edit(db, item, item.custom_config or {}, new_config)
         if new_config != (item.custom_config or {}):
             # A hosted item rewritten into a URL becomes one more link (T7).
             if not is_http_link(item) and is_http_link(

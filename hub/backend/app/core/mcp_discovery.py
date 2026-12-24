@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import mcp_gateway
 from app.core.http_mcp_rollout import enabled_for
+from app.core.mcp_access import sanitize_tool_annotations
 from app.core.metrics import record_mcp_discovery
 from app.core.secrets import runtime as secret_runtime
 from app.models.market import UserInstalledItem
@@ -417,6 +418,7 @@ async def invalidate_mcp_snapshot(
     snapshot.status = "unknown"
     snapshot.tools_snapshot = []
     snapshot.tool_fingerprint = None
+    snapshot.tool_annotations = None
     snapshot.source_fingerprint = None
     snapshot.checked_at = None
     snapshot.expires_at = None
@@ -506,6 +508,14 @@ async def _status_from_snapshot(
         tool_count=len(safe_tools) if available and owner_matches else 0,
         tools_count=len(safe_tools) if available and owner_matches else 0,
         tool_fingerprint=snapshot.tool_fingerprint if available and owner_matches else None,
+        tool_annotations=(
+            sanitize_tool_annotations(
+                getattr(snapshot, "tool_annotations", None),
+                names=[tool["name"] for tool in safe_tools],
+            )
+            if available and owner_matches
+            else {}
+        ),
         checked_at=snapshot.checked_at,
         expires_at=expires_at,
         ttl_seconds=ttl,
@@ -598,13 +608,18 @@ async def _probe_once(
     db: AsyncSession,
     item: UserInstalledItem,
     snapshot: McpConnectionSnapshot,
-) -> tuple[str | None, str | None, dict[str, Any], list[dict[str, Any]]]:
-    """One initialize/tools-list probe: (error_code, provider, facts, tools)."""
+) -> tuple[str | None, str | None, dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    """One initialize/tools-list probe: (error_code, provider, facts, tools, annotations).
+
+    ``annotations`` are the MCP tool hints the gateway sends next to the
+    tools (access modes R4); they are not part of the fingerprint.
+    """
 
     error_code: str | None = None
     error_provider: str | None = None
     error_facts: dict[str, Any] = {}
     tools: list[dict[str, Any]] = []
+    annotations: dict[str, Any] = {}
     mode = "none"
     try:
         mode, binding_id = _safe_auth(item)
@@ -642,6 +657,9 @@ async def _probe_once(
             error_facts = _response_facts(body)
         else:
             tools = _normalize_tools(body.get("tools"))
+            annotations = sanitize_tool_annotations(
+                body.get("annotations"), names=[tool["name"] for tool in tools]
+            )
             calculated = _tools_fingerprint(tools)
             if body.get("fingerprint") not in {None, calculated}:
                 error_code = "mcp_bad_response"
@@ -671,7 +689,9 @@ async def _probe_once(
         # Do not log exception text: an HTTP client exception may include
         # a URL or an upstream response body.
         error_code = "mcp_unreachable"
-    return error_code, error_provider, error_facts, tools if error_code is None else []
+    if error_code is not None:
+        return error_code, error_provider, error_facts, [], {}
+    return error_code, error_provider, error_facts, tools, annotations
 
 
 async def verify_mcp_connection(
@@ -707,6 +727,7 @@ async def verify_mcp_connection(
         snapshot.status = "checking"
         snapshot.tools_snapshot = []
         snapshot.tool_fingerprint = None
+        snapshot.tool_annotations = None
         snapshot.expires_at = None
         snapshot.last_error_code = None
         snapshot.last_error_safe = None
@@ -726,13 +747,14 @@ async def verify_mcp_connection(
         error_provider: str | None = None
         error_facts: dict[str, Any] = {}
         tools: list[dict[str, Any]] = []
+        annotations: dict[str, Any] = {}
         try:
             source_fingerprint = _source_fingerprint(item)
             mode, _ = _safe_auth(item)
         except (TypeError, ValueError, KeyError):
             error_code = "mcp_bad_response"
         if error_code is None:
-            error_code, error_provider, error_facts, tools = await _probe_once(db, item, snapshot)
+            error_code, error_provider, error_facts, tools, annotations = await _probe_once(db, item, snapshot)
         if error_code in _OAUTH_RETRY_CODES and mode == "oauth":
             # The provider ended the access token early (or never told us when
             # it expires): refresh it once and look again, so an agent run
@@ -744,7 +766,7 @@ async def verify_mcp_connection(
                 request_id=uuid4(),
             )
             if refreshed:
-                error_code, error_provider, error_facts, tools = await _probe_once(
+                error_code, error_provider, error_facts, tools, annotations = await _probe_once(
                     db, item, snapshot
                 )
 
@@ -754,6 +776,7 @@ async def verify_mcp_connection(
             snapshot.status = "verified"
             snapshot.tools_snapshot = tools
             snapshot.tool_fingerprint = _tools_fingerprint(tools)
+            snapshot.tool_annotations = annotations
             snapshot.source_fingerprint = source_fingerprint
             snapshot.expires_at = snapshot.checked_at + timedelta(seconds=SNAPSHOT_TTL_SECONDS)
             snapshot.last_error_code = None
@@ -762,6 +785,7 @@ async def verify_mcp_connection(
             snapshot.status = "error"
             snapshot.tools_snapshot = []
             snapshot.tool_fingerprint = None
+            snapshot.tool_annotations = None
             snapshot.source_fingerprint = source_fingerprint
             snapshot.expires_at = None
             snapshot.last_error_code = error_code

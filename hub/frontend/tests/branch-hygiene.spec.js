@@ -255,3 +255,33 @@ test('the BRANCHES_REPAIRED card lists every section and deletes the merged bran
   await expect(el.getByTestId('branch-repair-cleanup-result')).toHaveText('Deleted 1 branch(es).');
   expect(seen.cleanupBodies).toEqual([{ dry_run: false, names: [`task/${TASK_A}`] }]);
 });
+
+test('a cancelled pipeline run shows its status and merges from the panel', async ({ page }) => {
+  const RUN_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  await installHarness(page, {
+    branches: [
+      node('pipeline/daily-1a2b3c4d', 'pipeline', { action: 'merge', can_delete: true,
+        entity: { type: 'pipeline_run', id: RUN_ID, title: '', state: 'cancelled' } }),
+      node('pipeline/daily-5e6f7a8b', 'pipeline', { can_delete: false,
+        entity: { type: 'pipeline_run', id: TASK_A, title: '', state: 'running' } }),
+    ],
+  });
+  const calls = [];
+  await page.route(`**/api/v1/rooms/${ROOM_ID}/pipeline-runs/*/merge-branch`, route => {
+    calls.push(new URL(route.request().url()).pathname);
+    return route.fulfill({ status: 409, json: { detail: { code: 'conflict', message: 'conflicts with dev — nothing was merged' } } });
+  });
+  await openRoom(page);
+
+  const cancelled = row(page, 'daily-1a2b3c4d');
+  await expect(cancelled.getByTestId('git-pipeline-status')).toHaveText('cancelled');
+  await cancelled.hover();
+  await cancelled.getByTestId('git-branch-merge').click();
+  await expect(page.getByText('conflicts with dev — nothing was merged')).toBeVisible();
+  expect(calls).toEqual([`/api/v1/rooms/${ROOM_ID}/pipeline-runs/${RUN_ID}/merge-branch`]);
+
+  const running = row(page, 'daily-5e6f7a8b');
+  await expect(running.getByTestId('git-pipeline-status')).toHaveText('running');
+  await expect(running.getByTestId('git-branch-merge')).toHaveCount(0);
+  await expect(running.getByTestId('git-branch-delete')).toHaveCount(0);
+});

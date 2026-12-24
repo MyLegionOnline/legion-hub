@@ -91,6 +91,8 @@ class DiscoveryResponse(BaseModel):
     installed_item_id: UUID
     status: Literal["verified", "error"]
     tools: list["ToolInfo"] = Field(default_factory=list)
+    #: MCP annotation hints per tool name, outside ``tools`` and the fingerprint.
+    annotations: dict[str, dict[str, bool]] = Field(default_factory=dict)
     fingerprint: str | None = None
     checked_at: datetime
     expires_at: datetime | None = None
@@ -144,6 +146,9 @@ class ExecuteRequest(BaseModel):
     # told apart from a legitimate one.
     call_id: UUID | None = None
     context: ExecuteContext | None = None
+    # internal design notes E1: answer as NDJSON frames so
+    # the server can ask the person a question mid-call (MCP elicitation).
+    stream: bool = False
 
     @field_validator("custom_config")
     @classmethod
@@ -258,3 +263,12 @@ class ToolInfo(BaseModel):
 class ToolsResponse(BaseModel):
     installed_item_id: UUID
     tools: list[ToolInfo]
+    #: MCP annotation hints per tool name (see DiscoveryResponse.annotations).
+    annotations: dict[str, dict[str, bool]] = Field(default_factory=dict)
+
+
+class ElicitationAnswer(BaseModel):
+    """Hub's answer to a server's question (internal design notes E1)."""
+
+    action: Literal["accept", "decline", "cancel"]
+    content: dict[str, Any] | None = None

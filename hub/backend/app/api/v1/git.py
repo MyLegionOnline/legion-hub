@@ -108,7 +108,7 @@ def _task_state_enum(task: Task) -> Optional[TaskState]:
 
 
 class GitEntityOut(BaseModel):
-    type: str        # task | goal | session
+    type: str        # task | goal | session | pipeline_run
     id: str
     title: str
     state: Optional[str] = None
@@ -329,6 +329,17 @@ async def build_git_state(room_id: UUID, db: AsyncSession) -> GitStateOut:
         wsd_branches = await wsd.list_workspace_branches(str(room_id), bases)
     branch_info: dict[str, dict] = {b["name"]: b for b in wsd_branches}
 
+    run_by_branch: dict[str, Any] = {}
+    pipeline_names = [n for n in branch_info if n.startswith(PIPELINE_BRANCH_PREFIX)]
+    if pipeline_names:
+        from app.models.pipeline import PipelineRun
+
+        run_by_branch = {r.run_branch: r for r in (await db.execute(
+            select(PipelineRun).where(
+                PipelineRun.room_id == room_id, PipelineRun.run_branch.in_(pipeline_names),
+            )
+        )).scalars().all()}
+
     # ── Remote ahead/behind (for connection header) ────────────────────────
     remote_ab: Optional[dict] = None
     if gc.get("repo_url"):
@@ -451,6 +462,30 @@ async def build_git_state(room_id: UUID, db: AsyncSession) -> GitStateOut:
             # promote action when dev is ahead of main (open gate or pending work)
             if open_promo or (ahead is not None and ahead > 0):
                 action = "promote"
+
+        elif kind == "pipeline":
+            from app.models.pipeline import RUN_TERMINAL_STATUSES, RUN_WAITING_REVIEW
+
+            run = run_by_branch.get(name)
+            if run is None:
+                # The run's record is gone: a loose branch.
+                if merged is False:
+                    action = "merge"
+            else:
+                # No title: the branch name already carries the pipeline and the run.
+                entity = GitEntityOut(type="pipeline_run", id=str(run.id), title="", state=run.status)
+                if run.status == RUN_WAITING_REVIEW:
+                    review = (run.state or {}).get("review") or {}
+                    ci_st = review.get("ci_status")
+                    # The button approves the final review, once its checks are in.
+                    if review.get("stage") == "waiting":
+                        action = "merge"
+                elif run.status in RUN_TERMINAL_STATUSES and merged is False:
+                    # A cancelled, failed or rejected run keeps its branch: the
+                    # person decides whether its work goes in.
+                    action = "merge"
+                if run.status not in RUN_TERMINAL_STATUSES:
+                    can_delete = False
 
         elif kind == "other" and merged is False:
             action = "merge"
@@ -1668,6 +1703,20 @@ async def delete_git_branch(
             status_code=409,
             detail="A task is running — stop it, then delete the branch.",
         )
+
+    if branch.startswith(PIPELINE_BRANCH_PREFIX):
+        from app.models.pipeline import RUN_TERMINAL_STATUSES, PipelineRun
+
+        run = (await db.execute(
+            select(PipelineRun).where(
+                PipelineRun.room_id == room_id, PipelineRun.run_branch == branch,
+            )
+        )).scalars().first()
+        if run is not None and run.status not in RUN_TERMINAL_STATUSES:
+            raise HTTPException(
+                status_code=409,
+                detail=f"The pipeline run of this branch is {run.status} — finish or cancel it, then delete.",
+            )
 
     if task is not None and getattr(task, "worktree", None):
         # git refuses to delete a branch another worktree holds: release the

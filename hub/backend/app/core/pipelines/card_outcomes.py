@@ -19,9 +19,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.pipelines.proposals import PIPELINE_PROPOSED, PROPOSAL_DISMISSED, PROPOSAL_SAVED
-from app.core.pipelines.trigger_proposals import ACTION_UPDATE, PIPELINE_TRIGGER_PROPOSED
+from app.core.pipelines.trigger_proposals import ACTION_UPDATE, PIPELINE_TRIGGER_PROPOSED, WHAT
 from app.models.message import Message
-from app.models.pipeline import TRIGGER_CRON, TRIGGER_WEBHOOK, PipelineDef, PipelineTrigger
+from app.models.pipeline import TRIGGER_PIPELINE_FINISHED, TRIGGER_WEBHOOK, PipelineDef, PipelineTrigger
 
 # Older cards are not news any more; the cap keeps one note short.
 LOOKBACK = timedelta(days=7)
@@ -34,7 +34,7 @@ def _line(event_type: str, md: dict[str, Any]) -> str:
     name = md.get("pipeline_name") or md.get("name") or "?"
     status = md.get("status")
     if event_type == PIPELINE_TRIGGER_PROPOSED:
-        what = "schedule" if md.get("type") == "cron" else "webhook"
+        what = WHAT.get(md.get("type") or "cron", "trigger")
         action = "change the" if md.get("action") == ACTION_UPDATE else "add a"
         head = f"- card to {action} {what} of pipeline {name!r}: "
         if status == PROPOSAL_SAVED:
@@ -118,9 +118,14 @@ def _short_json(value: Any, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _describe(trig: PipelineTrigger) -> str:
+def _describe(trig: PipelineTrigger, names: Optional[dict] = None) -> str:
     c = trig.config or {}
     state = "on" if trig.enabled else "off"
+    if trig.type == TRIGGER_PIPELINE_FINISHED:
+        from app.core.pipelines import chain as pchain
+
+        source = str(c.get("source_pipeline_id") or "")
+        return f"{state}, {pchain.describe(c, (names or {}).get(source))}"
     if trig.type == TRIGGER_WEBHOOK:
         filters = c.get("filters") or []
         return (f"{state}, auth {c.get('auth') or 'hmac'}, {len(filters)} filter(s), "
@@ -145,10 +150,14 @@ async def room_trigger_states(room_id: UUID, db: AsyncSession) -> dict[str, dict
             .where(PipelineDef.room_id == room_id)
         )
     ).all()
+    # Chain triggers name their source: every pipeline of the room, archived too.
+    names = {str(i): n for i, n in (
+        await db.execute(select(PipelineDef.id, PipelineDef.name).where(PipelineDef.room_id == room_id))
+    ).all()} if any(t.type == TRIGGER_PIPELINE_FINISHED for t, _n in rows) else {}
     return {
         str(trig.id): {
             "p": name, "t": trig.type, "s": _signature(trig),
-            "k": str(trig.secret_ref or ""), "d": _describe(trig),
+            "k": str(trig.secret_ref or ""), "d": _describe(trig, names),
         }
         for trig, name in rows
     }
@@ -157,7 +166,7 @@ async def room_trigger_states(room_id: UUID, db: AsyncSession) -> dict[str, dict
 def trigger_change_lines(seen: dict[str, dict[str, str]], now: dict[str, dict[str, str]]) -> list[str]:
     """What changed between two snapshots, one line per trigger."""
     def what(state: dict[str, str]) -> str:
-        return "schedule" if state.get("t") == TRIGGER_CRON else "webhook"
+        return WHAT.get(state.get("t") or "", "trigger")
 
     lines: list[str] = []
     for tid, cur in now.items():
@@ -199,7 +208,7 @@ async def turn_note(session: Any, db: AsyncSession) -> str:
         if lines:
             if len(lines) > CHANGE_LINES:
                 lines = lines[:CHANGE_LINES] + [f"- … and {len(lines) - CHANGE_LINES} more; see pipeline_triggers."]
-            parts.append("[Since your last reply these pipeline schedules/webhooks changed "
+            parts.append("[Since your last reply these pipeline triggers changed "
                          "(the Triggers tab or your cards):\n" + "\n".join(lines) + "]")
     if seen != now:
         snap[SEEN_KEY] = now

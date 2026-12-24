@@ -146,6 +146,12 @@ TASK_ORIGIN_DIRECT_CONNECTOR = "direct_connector"
 # (internal design notes E3); Task.pipeline_run_id names the run.
 TASK_ORIGIN_PIPELINE = "pipeline"
 
+# Value of Task.origin for a goal-less task an agent proposed with
+# ``propose_task`` from a direct dialogue and the user approved on its card
+# (internal design notes). origin_session_id names the
+# dialogue. In a direct room the room's only agent reviews it as ChatMaster.
+TASK_ORIGIN_AGENT_PROPOSED = "agent_proposed"
+
 
 class DispatchStatus(str, Enum):
     BLOCKED = "blocked"      # has unfinished predecessors — not dispatched yet
@@ -263,7 +269,7 @@ class Task(SQLModel, table=True):
     # internal design notes E1: the task's own git worktree, as
     # the room container sees it (``/workspace/.legion/wt/<task8>``). NULL — the
     # task works in the room's shared tree (every task started before the
-    # ROOM_TASK_WORKTREES flag, and every task while the flag is off).
+    # ROOM_TASK_WORKTREES flag, and every task while it is switched off with 0).
     worktree: Optional[str] = Field(
         default=None,
         sa_column=Column("worktree", String, nullable=True),

@@ -10,43 +10,13 @@ import { Copy, KeyRound, Pencil, Plus, Trash2, Webhook, X } from 'lucide-react';
 import { pipelinesRequest, responseErrors } from '../api/pipelines';
 import { pt } from '../lib/pipelinesI18n';
 import { inputCls, inputStyle } from '../lib/pipelineUi';
-
-const OPS = ['eq', 'in', 'exists', 'regex'];
+import { FilterRows, InputMapRows } from './PipelineTriggerFields';
+import { filterToRow, rowsToFilters, mapToRows, rowsToMap, filterText, mapText } from '../lib/triggerFields';
 
 /** The full URL of a webhook from the path the API returns. */
 function webhookUrl(path) {
   const base = import.meta.env.VITE_API_URL || window.location.origin;
   return `${base}${path}`;
-}
-
-/** "42" → 42, "true" → true, "x" → "x": the value a person types in a filter. */
-function parseLiteral(text) {
-  const t = text.trim();
-  if (t === '') return '';
-  try {
-    const v = JSON.parse(t);
-    if (v === null || ['number', 'boolean', 'string'].includes(typeof v)) return v;
-  } catch { /* plain text */ }
-  return t;
-}
-
-function literalText(value) {
-  if (value === null) return 'null';
-  if (typeof value === 'string') return value;
-  return JSON.stringify(value);
-}
-
-function filterToRow(f) {
-  if (f.op === 'in') return { path: f.path, op: 'in', value: (f.value || []).map(literalText).join(', ') };
-  if (f.op === 'exists') return { path: f.path, op: 'exists', value: f.value === false ? 'false' : 'true' };
-  return { path: f.path, op: f.op, value: f.op === 'regex' ? f.value : literalText(f.value) };
-}
-
-function rowToFilter(r) {
-  if (r.op === 'in') return { path: r.path.trim(), op: 'in', value: r.value.split(',').map(parseLiteral).filter(v => v !== '') };
-  if (r.op === 'exists') return { path: r.path.trim(), op: 'exists', value: r.value !== 'false' };
-  if (r.op === 'regex') return { path: r.path.trim(), op: 'regex', value: r.value };
-  return { path: r.path.trim(), op: 'eq', value: parseLiteral(r.value) };
 }
 
 function CopyButton({ text, label }) {
@@ -93,7 +63,7 @@ function WebhookForm({ room, token, pipeline, trigger, onSaved, onClose }) {
   const fields = Object.keys(pipeline?.spec?.input_schema?.properties || {});
   const [auth, setAuth] = useState(trigger?.auth || 'hmac');
   const [filters, setFilters] = useState(() => (trigger?.filters || []).map(filterToRow));
-  const [mapRows, setMapRows] = useState(() => Object.entries(trigger?.input_map || {}).map(([field, path]) => ({ field, path })));
+  const [mapRows, setMapRows] = useState(() => mapToRows(trigger?.input_map));
   const [staticInput, setStaticInput] = useState(() => {
     const v = trigger?.input;
     return v && Object.keys(v).length ? JSON.stringify(v, null, 2) : '';
@@ -103,20 +73,15 @@ function WebhookForm({ room, token, pipeline, trigger, onSaved, onClose }) {
   const [error, setError] = useState(null);
   const [saving, setSaving] = useState(false);
 
-  const setFilter = (i, patch) => setFilters(rows => rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
-  const setMap = (i, patch) => setMapRows(rows => rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
-
   const save = async () => {
     let input = {};
     if (staticInput.trim()) {
       try { input = JSON.parse(staticInput); } catch { setError(pt('webhookInputJson')); return; }
     }
-    const inputMap = {};
-    for (const r of mapRows) if (r.field.trim()) inputMap[r.field.trim()] = r.path.trim();
     const body = {
       auth,
-      filters: filters.filter(r => r.path.trim()).map(rowToFilter),
-      input_map: inputMap,
+      filters: rowsToFilters(filters),
+      input_map: rowsToMap(mapRows),
       input,
       idempotency_path: idem.trim() || null,
       max_runs_per_hour: Number.parseInt(limit, 10),
@@ -132,7 +97,6 @@ function WebhookForm({ room, token, pipeline, trigger, onSaved, onClose }) {
   };
 
   const label = 'block text-[11px] font-medium mb-1';
-  const small = 'text-[10px] px-2 py-0.5 rounded-full';
   return (
     <div className="rounded-xl p-3 flex flex-col gap-3" style={{ border: '1px solid var(--border)', background: 'var(--bg-panel)' }}
       data-testid="pipeline-webhook-form">
@@ -151,57 +115,10 @@ function WebhookForm({ room, token, pipeline, trigger, onSaved, onClose }) {
         </select>
       </div>
 
-      <div>
-        <p className={label} style={{ color: 'var(--text-secondary)' }}>{pt('webhookFilters')}</p>
-        <p className="text-[10px] mb-1" style={{ color: 'var(--text-muted)' }}>{pt('webhookPathsHint')}</p>
-        {filters.map((r, i) => (
-          <div key={i} className="flex gap-1 mb-1" data-testid="pipeline-webhook-filter">
-            <input aria-label={pt('webhookFilterPath')} value={r.path} onChange={e => setFilter(i, { path: e.target.value })}
-              placeholder="action" className={`${inputCls} font-mono`} style={inputStyle} maxLength={200} />
-            <select aria-label={pt('webhookFilterOp')} value={r.op} onChange={e => setFilter(i, { op: e.target.value })}
-              className="rounded-lg px-1 text-xs" style={inputStyle}>
-              {OPS.map(op => <option key={op} value={op}>{pt(`webhookOp_${op}`)}</option>)}
-            </select>
-            {r.op === 'exists' ? (
-              <select aria-label={pt('webhookFilterValue')} value={r.value} onChange={e => setFilter(i, { value: e.target.value })}
-                className={inputCls} style={inputStyle}>
-                <option value="true">{pt('webhookExistsYes')}</option>
-                <option value="false">{pt('webhookExistsNo')}</option>
-              </select>
-            ) : (
-              <input aria-label={pt('webhookFilterValue')} value={r.value} onChange={e => setFilter(i, { value: e.target.value })}
-                placeholder={r.op === 'in' ? 'opened, reopened' : r.op === 'regex' ? '^feat' : 'opened'}
-                className={`${inputCls} font-mono`} style={inputStyle} maxLength={500} />
-            )}
-            <button type="button" aria-label={pt('remove')} onClick={() => setFilters(rows => rows.filter((_, j) => j !== i))}
-              style={{ color: 'var(--text-muted)' }}><X size={12} /></button>
-          </div>
-        ))}
-        <button type="button" className={small} style={{ border: '1px solid var(--border)', color: 'var(--text-secondary)' }}
-          onClick={() => setFilters(rows => [...rows, { path: '', op: 'eq', value: '' }])}>
-          + {pt('webhookAddFilter')}
-        </button>
-      </div>
+      <FilterRows rows={filters} setRows={setFilters} hint={pt('webhookPathsHint')} />
 
-      <div>
-        <p className={label} style={{ color: 'var(--text-secondary)' }}>{pt('webhookInputMap')}</p>
-        {mapRows.map((r, i) => (
-          <div key={i} className="flex gap-1 mb-1 items-center" data-testid="pipeline-webhook-map">
-            <input aria-label={pt('webhookMapField')} value={r.field} onChange={e => setMap(i, { field: e.target.value })}
-              list="pipeline-webhook-fields" placeholder={fields[0] || 'field'} className={`${inputCls} font-mono`} style={inputStyle} maxLength={64} />
-            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>←</span>
-            <input aria-label={pt('webhookMapPath')} value={r.path} onChange={e => setMap(i, { path: e.target.value })}
-              placeholder="pull_request.title" className={`${inputCls} font-mono`} style={inputStyle} maxLength={200} />
-            <button type="button" aria-label={pt('remove')} onClick={() => setMapRows(rows => rows.filter((_, j) => j !== i))}
-              style={{ color: 'var(--text-muted)' }}><X size={12} /></button>
-          </div>
-        ))}
-        <datalist id="pipeline-webhook-fields">{fields.map(f => <option key={f} value={f} />)}</datalist>
-        <button type="button" className={small} style={{ border: '1px solid var(--border)', color: 'var(--text-secondary)' }}
-          onClick={() => setMapRows(rows => [...rows, { field: '', path: '' }])}>
-          + {pt('webhookAddMap')}
-        </button>
-      </div>
+      <InputMapRows rows={mapRows} setRows={setMapRows} fields={fields} label={pt('webhookInputMap')}
+        pathLabel={pt('webhookMapPath')} pathPlaceholder="pull_request.title" listId="pipeline-webhook-fields" />
 
       <div>
         <label className={label} style={{ color: 'var(--text-secondary)' }} htmlFor="pipeline-webhook-input">{pt('webhookStaticInput')}</label>
@@ -235,13 +152,6 @@ function WebhookForm({ room, token, pipeline, trigger, onSaved, onClose }) {
       </div>
     </div>
   );
-}
-
-function filterText(f) {
-  if (f.op === 'exists') return `${f.path} ${f.value === false ? pt('webhookExistsNo') : pt('webhookExistsYes')}`;
-  if (f.op === 'in') return `${f.path} ∈ [${(f.value || []).map(literalText).join(', ')}]`;
-  if (f.op === 'regex') return `${f.path} ~ /${f.value}/`;
-  return `${f.path} = ${literalText(f.value)}`;
 }
 
 function WebhookRow({ room, token, pipeline, trigger, onChanged, onEdit, onOpenRun, onSecret }) {
@@ -296,7 +206,7 @@ function WebhookRow({ room, token, pipeline, trigger, onChanged, onEdit, onOpenR
       )}
       {Object.keys(trigger.input_map || {}).length > 0 && (
         <p className="font-mono text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
-          {pt('webhookInputMap')}: {Object.entries(trigger.input_map).map(([k, v]) => `${k} ← ${v}`).join(', ')}
+          {pt('webhookInputMap')}: {mapText(trigger.input_map)}
         </p>
       )}
       {last && (

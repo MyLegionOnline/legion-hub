@@ -11,7 +11,8 @@
  * PIPELINE_PROPOSED          — E7: a pipeline ChatMaster proposed. Nothing is
  *                              saved until the person binds the roles and
  *                              presses Save (POST …/pipelines/proposals/{id}/save).
- * PIPELINE_TRIGGER_PROPOSED  — a schedule or webhook ChatMaster proposed (or a
+ * PIPELINE_TRIGGER_PROPOSED  — a schedule, webhook or chain trigger ("after
+ *                              pipeline A ends") ChatMaster proposed (or a
  *                              change of one); the person applies it (POST
  *                              …/pipelines/trigger-proposals/{id}/save). A new
  *                              webhook's key is shown once, from that response.
@@ -25,7 +26,7 @@ import { ruleSummary } from '../lib/scheduleRule';
 import { specConditions } from '../lib/pipelineSpec';
 import { PipelineGraph } from './PipelineGraph';
 import { WebhookSecret } from './PipelineWebhooks';
-import { Clock, Webhook, Workflow, CheckCircle, AlertTriangle, XCircle, Ban, ChevronDown, ChevronUp, GitMerge, Loader2 } from 'lucide-react';
+import { Clock, Link2, Webhook, Workflow, CheckCircle, AlertTriangle, XCircle, Ban, ChevronDown, ChevronUp, GitMerge, Loader2 } from 'lucide-react';
 
 export const PIPELINE_CARD_EVENTS = new Set([
   'PIPELINE_RUN_STARTED',
@@ -90,7 +91,9 @@ function PipelineStartedLine({ msg }) {
         <span>
           Pipeline <b style={{ color: 'var(--text-primary)' }}>{md.pipeline_name || 'run'}</b>
           {md.version != null && <span style={{ color: 'var(--text-muted)' }}> v{md.version}</span>} started
-          {md.trigger_type && md.trigger_type !== 'manual' && <span style={{ color: 'var(--text-muted)' }}> · {md.trigger_type}</span>}
+          {md.trigger_type && md.trigger_type !== 'manual' && (
+            <span style={{ color: 'var(--text-muted)' }}> · {md.trigger_type === 'pipeline' ? pt('chainRunShort') : md.trigger_type}</span>
+          )}
         </span>
         <span style={{ color: 'var(--text-muted)' }}>{msg.time}</span>
       </div>
@@ -591,13 +594,15 @@ function fireTimeIn(iso, tz) {
   }
 }
 
-function changeText(key, value) {
+function changeText(key, value, chain = null) {
+  if (key === 'source_pipeline_id') return `${pt('chainSource')}: ${chain?.source_pipeline_name || value}`;
+  if (key === 'statuses') return `${pt('chainStatuses')}: ${(value || []).map(s => pt(`status_${s}`)).join(', ')}`;
   if (key === 'enabled') return value ? pt('triggerProposalTurnOn') : pt('triggerProposalTurnOff');
   if (key === 'filters') {
     return `${pt('webhookFilters')}: ${(value || []).map(f => `${f.path} ${f.op}${f.op === 'exists' ? '' : ` ${JSON.stringify(f.value)}`}`).join(' AND ') || '—'}`;
   }
   if (key === 'input_map') {
-    return `${pt('webhookInputMap')}: ${Object.entries(value || {}).map(([k, v]) => `${k} ← ${v}`).join(', ') || '—'}`;
+    return `${chain ? pt('chainInputMap') : pt('webhookInputMap')}: ${Object.entries(value || {}).map(([k, v]) => `${k} ← ${v}`).join(', ') || '—'}`;
   }
   if (key === 'cron') return `${pt('scheduleCron').split(' (')[0]}: ${value}`;
   if (key === 'rule') return `${pt('scheduleCron').split(' (')[0]}: ${ruleSummary(value)}`;
@@ -611,6 +616,7 @@ function changeText(key, value) {
 function TriggerProposalCard({ msg, token, roomId }) {
   const md = msg.metadata || {};
   const isCron = md.type === 'cron';
+  const isChain = md.type === 'pipeline_finished';
   const isUpdate = md.action === 'update';
   const changes = md.changes || {};
   const [pending, setPending] = useState(false);
@@ -648,13 +654,22 @@ function TriggerProposalCard({ msg, token, roomId }) {
     }
   };
 
-  const Icon = isCron ? Clock : Webhook;
-  const title = isUpdate
-    ? (isCron ? pt('triggerProposalChangeSchedule') : pt('triggerProposalChangeWebhook'))
-    : (isCron ? pt('triggerProposalNewSchedule') : pt('triggerProposalNewWebhook'));
+  const Icon = isCron ? Clock : isChain ? Link2 : Webhook;
+  const kind = isCron ? 'Schedule' : isChain ? 'Chain' : 'Webhook';
+  const title = pt(`triggerProposal${isUpdate ? 'Change' : 'New'}${kind}`);
   const webhook = md.webhook || {};
+  const chain = md.chain || {};
   const rows = isUpdate
-    ? Object.entries(changes).map(([k, v]) => changeText(k, v))
+    ? Object.entries(changes).map(([k, v]) => changeText(k, v, isChain ? chain : null))
+    : isChain
+      ? [
+        `${pt('chainAfter')} ${chain.source_pipeline_name || chain.source_pipeline_id} ${pt('chainEnds', { statuses: (chain.statuses || ['succeeded']).map(s => pt(`status_${s}`)).join(', ') })}`,
+        ...(chain.filters?.length ? [changeText('filters', chain.filters)] : []),
+        ...(Object.keys(chain.input_map || {}).length ? [changeText('input_map', chain.input_map, chain)] : []),
+        ...(chain.input && Object.keys(chain.input).length ? [changeText('input', chain.input)] : []),
+        changeText('max_runs_per_hour', chain.max_runs_per_hour),
+        ...(changes.enabled === false ? [changeText('enabled', false)] : []),
+      ]
     : isCron
       ? [md.rule ? changeText('rule', md.rule) : changeText('cron', md.cron), changeText('input', changes.input ?? {}), ...(changes.enabled === false ? [changeText('enabled', false)] : [])]
       : [

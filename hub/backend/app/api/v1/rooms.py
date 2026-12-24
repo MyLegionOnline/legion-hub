@@ -17,13 +17,19 @@ from app.models.message import Message
 from app.models.agent import Agent
 from app.models.agent_memory import AgentMemory
 from app.models.user import User
-from app.models.market import RoomMcpScope, RoomMcpScopeAgent, RoomMcpServer, UserInstalledItem
+from app.models.market import RoomMcpAccess, RoomMcpScope, RoomMcpScopeAgent, RoomMcpServer, UserInstalledItem
 from app.models.workspace import Workspace, WorkspaceUsage
 from app.models.personal_mcp import PersonalMcpRuntime
 from app.api.v1.user_installed_items import InstalledItemOut, _as_out
 from app.core.mcp_discovery import is_http_link, mcp_connection_status
 from app.models.mcp_connection import McpConnectionSnapshot
-from app.schemas.mcp_connection import McpAgentScopeIn, McpAgentScopeOut, McpRoomBindingOut
+from app.schemas.mcp_connection import (
+    McpAccessModeIn,
+    McpAccessModeOut,
+    McpAgentScopeIn,
+    McpAgentScopeOut,
+    McpRoomBindingOut,
+)
 from app.schemas.room import RoomCreate, RoomOut, RoomUpdate, RoomStateUpdate
 from app.core.room_members import (
     RoomAgentMembershipError,
@@ -38,6 +44,9 @@ from app.core.room_members import (
 class QuestionAnswerIn(BaseModel):
     selected_options: list[str] = []
     free_text: Optional[str] = None
+    #: Form answer to an MCP server's question (``MCP_ELICITATION`` card,
+    #: internal design notes E3); ignored elsewhere.
+    content: Optional[dict[str, Any]] = None
 
 
 class RoomSwitchIn(BaseModel):
@@ -109,6 +118,7 @@ async def list_room_mcp_servers(
             for snapshot in snapshot_result.scalars().all()
         }
     scopes = await _room_mcp_scopes(room_id, [item.id for item in items], db)
+    access_modes = await _room_mcp_access_modes(room_id, [item.id for item in items], db)
     output: list[InstalledItemOut] = []
     for item in items:
         connection = await mcp_connection_status(
@@ -129,6 +139,7 @@ async def list_room_mcp_servers(
                     )
                 ],
                 agent_scope=scopes.get(item.id) or McpAgentScopeOut(),
+                access_mode=McpAccessModeOut(mode=access_modes.get(item.id, "ask")),
             )
         )
     return output
@@ -163,6 +174,74 @@ async def _room_mcp_scopes(
         if scope.mode == "selected":
             scope.agent_ids.append(agent_id)
     return scopes
+
+
+async def _room_mcp_access_modes(
+    room_id: UUID, item_ids: list[UUID], db: AsyncSession
+) -> dict[UUID, str]:
+    """Access modes of *item_ids* in one room; an item without a row is ``ask``."""
+    if not item_ids:
+        return {}
+    rows = await db.execute(
+        select(RoomMcpAccess).where(
+            RoomMcpAccess.room_id == room_id,
+            RoomMcpAccess.user_installed_item_id.in_(item_ids),
+        )
+    )
+    from app.core.mcp_access import parse_mode
+
+    return {row.user_installed_item_id: parse_mode(row.mode).value for row in rows.scalars().all()}
+
+
+_ACCESS_MODE_LABEL = {"ask": "Ask", "confirm": "Confirm", "trusted": "Trusted"}
+
+
+@router.put("/{room_id}/mcp-servers/{installed_item_id}/access", response_model=McpAccessModeOut)
+async def set_room_mcp_server_access(
+    room_id: UUID,
+    installed_item_id: UUID,
+    body: McpAccessModeIn,
+    db: AsyncSession = Depends(get_session),
+    current_user: User = Depends(deps.get_current_user),
+) -> McpAccessModeOut:
+    """Set one attached MCP server's access mode in the room.
+
+    internal design notes R1: the mode belongs to the
+    server in this room, not to an agent. ``ask`` is stored as a row too, so
+    the event history shows who chose it; a missing row reads the same.
+    The VPS policy (``Room.vps_access_mode``) is separate and untouched.
+    """
+    await _require_room_member(room_id, current_user.id, db)
+    item = await _require_owned_active_mcp(installed_item_id, current_user.id, db, require_active=False)
+    if await db.get(RoomMcpServer, (room_id, installed_item_id)) is None:
+        raise HTTPException(status_code=409, detail="The MCP server is not attached to this room")
+    access = await db.get(RoomMcpAccess, (room_id, installed_item_id))
+    previous = access.mode if access is not None else "ask"
+    if access is None:
+        access = RoomMcpAccess(room_id=room_id, user_installed_item_id=installed_item_id)
+        db.add(access)
+    access.mode = body.mode
+    access.updated_by = current_user.id
+    access.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+
+    if previous != body.mode:
+        from app.core.events import emit_event
+
+        await emit_event(
+            room_id=room_id,
+            event_type="ROOM_MCP_ACCESS_CHANGED",
+            content=f"MCP {item.name}: access mode {_ACCESS_MODE_LABEL[previous]} → {_ACCESS_MODE_LABEL[body.mode]}",
+            db=db,
+            metadata={
+                "installed_item_id": str(installed_item_id),
+                "mode": body.mode,
+                "previous_mode": previous,
+                "decided_by": "user",
+                "user_id": str(current_user.id),
+            },
+        )
+    return McpAccessModeOut(mode=body.mode)
 
 
 @router.put("/{room_id}/mcp-servers/{installed_item_id}/scope", response_model=McpAgentScopeOut)
@@ -308,6 +387,13 @@ async def unassign_room_mcp_server(
         delete(RoomMcpScope).where(
             RoomMcpScope.room_id == room_id,
             RoomMcpScope.user_installed_item_id == installed_item_id,
+        )
+    )
+    # ...and from the "ask" access mode (internal design notes R1).
+    await db.execute(
+        delete(RoomMcpAccess).where(
+            RoomMcpAccess.room_id == room_id,
+            RoomMcpAccess.user_installed_item_id == installed_item_id,
         )
     )
     await db.commit()
@@ -1215,13 +1301,32 @@ async def answer_agent_question(
 
     from app.core import ask_user_registry as _reg
 
-    resolved = _reg.resolve(
-        question_id,
-        {
-            "selected_options": answer_in.selected_options,
-            "free_text": answer_in.free_text,
-        },
-    )
+    answer: dict[str, Any] = {
+        "selected_options": answer_in.selected_options,
+        "free_text": answer_in.free_text,
+        "user_id": str(current_user.id),
+    }
+    pending = _reg.get(question_id)
+    if pending is not None and pending.room_id != room_id:
+        # A question of another room is not answered through this one.
+        raise HTTPException(
+            status_code=404,
+            detail="Question not found or already answered (may have timed out)",
+        )
+    if pending is not None and "requestedSchema" in (pending.data or {}):
+        # An MCP server's form: a bad answer is refused here and the card stays
+        # open, rather than reaching the server (or the Gateway's 422).
+        from app.core import mcp_access, mcp_access_runtime
+
+        if mcp_access_runtime.ELICITATION_ACCEPT in answer_in.selected_options:
+            try:
+                answer["content"] = mcp_access.validate_answer_content(
+                    pending.data["requestedSchema"], answer_in.content
+                )
+            except mcp_access.ElicitationSchemaError as exc:
+                raise HTTPException(status_code=422, detail=f"The answer does not fit the form: {exc}")
+
+    resolved = _reg.resolve(question_id, answer)
     if not resolved:
         raise HTTPException(
             status_code=404,
